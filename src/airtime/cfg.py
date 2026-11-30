@@ -44,9 +44,9 @@ RTMPOSE_ONNX = _dir(
     "AIRTIME_RTMPOSE",
     MODELS_DIR / "rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288.onnx",
 )
-# SAM2（M1 跟踪用的视频分割）
+# SAM2（M1 跟踪用的视频分割，统一使用 SAM2.1）
 SAM2_DIR = _dir("AIRTIME_SAM2", MODELS_DIR / "sam2")
-SAM2_CKPT = _dir("AIRTIME_SAM2_CKPT", MODELS_DIR / "sam2_hiera_large.pt")
+SAM2_CKPT = _dir("AIRTIME_SAM2_CKPT", MODELS_DIR / "sam2.1_hiera_large.pt")
 # GEM-X（M3 三维人体重建）
 GEMX_DIR = _dir("AIRTIME_GEMX", MODELS_DIR / "GEM-X")
 GEMX_CKPT = _dir(
@@ -61,13 +61,13 @@ SAM2_PYTHON = os.environ.get("AIRTIME_SAM2_PYTHON", "") or GEMX_PYTHON
 
 
 def resolve_sam2_config(ckpt: Path) -> str:
-    """根据 SAM2 权重文件名自动匹配对应的 Hydra 配置路径。"""
+    """根据 SAM2 权重文件名自动匹配对应的 Hydra 配置路径（默认统一为 SAM2.1）。"""
     override = os.environ.get("AIRTIME_SAM2_CONFIG", "").strip()
     if override:
         return override
     name = ckpt.name.lower()
-    is_v21 = (SAM2_DIR / "sam2" / "configs" / "sam2.1").is_dir() or "2.1" in name
-    prefix = "configs/sam2.1/sam2.1_hiera_" if is_v21 else "configs/sam2/sam2_hiera_"
+    is_legacy_v20 = name.startswith("sam2_") and "2.1" not in name
+    prefix = "configs/sam2/sam2_hiera_" if is_legacy_v20 else "configs/sam2.1/sam2.1_hiera_"
     if "large" in name or name.endswith("_l.pt"):
         suffix = "l.yaml"
     elif "base" in name or "b+" in name:
