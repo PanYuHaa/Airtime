@@ -131,10 +131,10 @@ mkdir -p models
 #     https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/
 #     rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288.onnx
 
-# (3) SAM2 分割
+# (3) SAM2.1 分割
 #     https://github.com/facebookresearch/sam2
 #     models/sam2/          整个代码目录
-#     models/sam2_hiera_large.pt
+#     models/sam2.1_hiera_large.pt
 
 # (4) GEM-X 权重
 #     按 GEM-X 官方说明下载到 models/GEM-X/
@@ -146,7 +146,7 @@ mkdir -p models
 models/
 ├── yolox_x_8xb8-300e_humanart-a39d44ed.onnx
 ├── rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288.onnx
-├── sam2_hiera_large.pt
+├── sam2.1_hiera_large.pt
 ├── sam2/                      ← SAM2 代码
 └── GEM-X/                     ← GEM-X 代码与权重
     └── checkpoints/gem_x.ckpt

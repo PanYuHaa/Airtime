@@ -18,12 +18,11 @@ fi
 
 mkdir -p "${AIRTIME_DATA:-/data}" "${AIRTIME_OUTPUT:-/runs}"
 
-# 上游 sam2 仓库同时带 configs/sam2.1/，不显式覆盖的话
-# cfg.resolve_sam2_config() 会误判成 2.1，与默认权重 sam2_hiera_large.pt（2.0）不匹配。
+# 统一使用 SAM2.1（对应默认权重 sam2.1_hiera_large.pt）。
 # 只在全量档（/opt/sam2 存在）导出默认值：轻量档没有 SAM2 代码，保留自动匹配，
 # 也让镜像内的 pytest 用例可以正常通过。显式传进来的值优先。
 if [ -d "${AIRTIME_SAM2:-/opt/sam2}" ]; then
-  export AIRTIME_SAM2_CONFIG="${AIRTIME_SAM2_CONFIG:-configs/sam2/sam2_hiera_l.yaml}"
+  export AIRTIME_SAM2_CONFIG="${AIRTIME_SAM2_CONFIG:-configs/sam2.1/sam2.1_hiera_l.yaml}"
 fi
 
 exec "$@"

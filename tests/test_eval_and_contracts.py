@@ -23,10 +23,13 @@ def test_pipeline_config_and_soma_joints_contract() -> None:
 
 
 def test_resolve_sam2_config_variants() -> None:
-    assert cfg.resolve_sam2_config(Path("sam2_hiera_large.pt")).endswith("_l.yaml")
-    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_small.pt")).endswith("_s.yaml")
-    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_tiny.pt")).endswith("_t.yaml")
-    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_base_plus.pt")).endswith("_b+.yaml")
+    assert cfg.SAM2_CKPT.name == "sam2.1_hiera_large.pt"
+    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_large.pt")) == "configs/sam2.1/sam2.1_hiera_l.yaml"
+    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_small.pt")) == "configs/sam2.1/sam2.1_hiera_s.yaml"
+    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_tiny.pt")) == "configs/sam2.1/sam2.1_hiera_t.yaml"
+    assert cfg.resolve_sam2_config(Path("sam2.1_hiera_base_plus.pt")) == "configs/sam2.1/sam2.1_hiera_b+.yaml"
+    # 向后兼容显式指定的旧版 2.0 权重名
+    assert cfg.resolve_sam2_config(Path("sam2_hiera_large.pt")) == "configs/sam2/sam2_hiera_l.yaml"
 
 
 def test_m1_lock_iou_and_build_tracks() -> None:

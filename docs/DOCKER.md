@@ -112,7 +112,7 @@ IMAGE_TAG=full WITH_GEMX=1 docker compose build
 models/
 ├── yolox_x_8xb8-300e_humanart-a39d44ed.onnx
 ├── rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288.onnx
-├── sam2_hiera_large.pt
+├── sam2.1_hiera_large.pt
 └── GEM-X/
     ├── weights/          # body_s240000.ckpt, vitpose.pth, yolox_humanart.onnx,
     │                     # motion_native77_e774_s292175.ckpt, motion_stats_raw.npz
@@ -140,15 +140,15 @@ curl --fail --location -o /tmp/rtmpose.zip \
 
 两个 zip 都把里面的 `end2end.onnx` 取出，分别重命名为目录树里的两个 `.onnx` 文件名。
 
-**(3) SAM2 权重**
+**(3) SAM2.1 权重**
 
 ```bash
-curl --fail --location -o models/sam2_hiera_large.pt \
+curl --fail --location -o models/sam2.1_hiera_large.pt \
   https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt
 ```
 
-> 文件名保持 `sam2_hiera_large.pt` 即可；`cfg.resolve_sam2_config()` 会按文件名/目录结构自动匹配
-> Hydra 配置（`configs/sam2.1/sam2.1_hiera_l.yaml`）。如需强制指定，用 `AIRTIME_SAM2_CONFIG`。
+> 统一使用 SAM2.1 权重（默认 `sam2.1_hiera_large.pt`）；`cfg.resolve_sam2_config()` 会自动匹配
+> Hydra 配置 `configs/sam2.1/sam2.1_hiera_l.yaml`。如需覆盖，用 `AIRTIME_SAM2_CONFIG`。
 > **SAM2 代码只在全量档烘入镜像**（`/opt/sam2`），精简档没有，SAM2 补帧会自动跳过。
 
 **(4) GEM-X 权重**（HuggingFace，`nvidia/GEM-X`，gated=false，无需申请权限）：
@@ -270,7 +270,7 @@ make docker-clean                             # 删除 airtime:dev 和 airtime:f
 
 `docker-compose.yml` 已显式设置除 `AIRTIME_SAM2_CONFIG` 外的全部变量（指向镜像内的代码与 venv）；
 `AIRTIME_SAM2_CONFIG` 默认留空走自动推断。全量档的 `entrypoint.sh` 在检测到 `/opt/sam2` 时会补上
-默认值 `configs/sam2/sam2_hiera_l.yaml`；需要覆盖时用 compose 的 `-e` 或在 `environment:` 段追加。
+默认值 `configs/sam2.1/sam2.1_hiera_l.yaml`；需要覆盖时用 compose 的 `-e` 或在 `environment:` 段追加。
 
 ---
 
