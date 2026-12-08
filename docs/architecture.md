@@ -29,8 +29,8 @@ Airtime intentionally separates lightweight 2D/post-processing workloads from he
 
 | Runtime Environment | Modules | Key Dependencies |
 |---|---|---|
-| **Main Environment** (`.venv`) | `run.py`, `cfg.py`, `eval.py`, `time_contract.py`, `m0_prep.py`, `m1_track.py`, `m2_pose2d.py`, `m3_gemx.py`, `m3f_fuse.py`, `m8_overlay.py` | `numpy`, `opencv-python`, `onnxruntime-gpu`, `rtmlib`, `ffmpeg` |
-| **Torch/CUDA Subprocess** (`AIRTIME_GEMX_PYTHON` / `AIRTIME_SAM2_PYTHON`) | `m1_run_sam2.py`, `m3_run_gemx.py` | `torch` + CUDA, `GEM-X`, `SAM2` |
+| **Main Environment** (`.venv`) | `run.py`, `cfg.py`, `eval.py`, `segments.py`, `stage.py`, `time_contract.py`, `m0_prep.py`, `m1_track.py`, `m2_pose2d.py`, `m3_gemx.py`, `m3f_fuse.py`, `m8_overlay.py` | Python `3.10+`, `numpy`, `opencv-python`, `onnxruntime` (or `[gpu]`), `rtmlib`, `ffmpeg` |
+| **Torch/CUDA Subprocess** (`AIRTIME_GEMX_PYTHON` / `AIRTIME_SAM2_PYTHON`) | `m1_run_sam2.py`, `m3_run_gemx.py`, `m3_export.py` | Python `3.12`, CUDA `12.8`, `torch>=2.10`, `GEM-X`, `SAM2.1` |
 
 This design prevents ABI and CUDA/PyTorch version conflicts while allowing `airtime` to run on lightweight environments (see [ADR-001](adr/001-cross-process-torch-isolation.md)).
 

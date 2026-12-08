@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "airtime"
-version = "1.0.0"
+version = "1.0.1"
 description = "Airtime — Freestyle ski motion analysis from a single video"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,13 +29,14 @@ classifiers = [
 dependencies = [
     "numpy>=1.24",
     "opencv-python>=4.8",
-    "onnxruntime-gpu>=1.17",
+    "onnxruntime>=1.17",
     "rtmlib>=0.0.10",
 ]
 
 [project.optional-dependencies]
-# 三维重建需要（按官方说明安装 CUDA 版 torch）
-gemx = ["torch>=2.0", "torchvision"]
+gpu = ["onnxruntime-gpu>=1.17"]
+# GEM-X / SAM2 独立 torch + CUDA 子环境（Python 3.12 + CUDA 12.8 + torch >= 2.10）
+gemx = ["torch>=2.10", "torchvision"]
 dev = ["pytest>=7", "ruff"]
 
 [project.scripts]

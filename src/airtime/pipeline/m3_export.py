@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""
-P1 M3：从 GEM-X .pt 导出为 npz（直接读文件，不依赖目录结构）
-
-复用 P0 的 export_gemx.py 逻辑，但接受明确的 .pt 路径。
-"""
+"""M3 导出工具：从 GEM-X `.pt` 预测结果导出为标准 `.npz` 块文件。"""
 import argparse
 from pathlib import Path
 

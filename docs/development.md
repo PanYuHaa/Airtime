@@ -12,19 +12,25 @@ cd Airtime
 
 python3 -m venv .venv
 source .venv/bin/activate
+# CPU / macOS
 pip install -e ".[dev]"
+
+# NVIDIA GPU (Ubuntu / WSL2): rtmlib pulls CPU onnxruntime into the shared package dir
+pip install -e ".[gpu,dev]"
+pip uninstall -y onnxruntime
+pip install --force-reinstall --no-deps onnxruntime-gpu
 ```
 
-Configure external data and weight directories via environment variables rather than modifying code:
+Configure external data, weights, and the torch + CUDA subprocess environment (Python `3.12` + CUDA `12.8` + PyTorch `>= 2.10`) via environment variables rather than modifying code:
 
 ```bash
 export AIRTIME_MODELS=/path/to/models
 export AIRTIME_DATA=/path/to/data
 export AIRTIME_OUTPUT=/path/to/runs
 export AIRTIME_GEMX=/path/to/GEM-X
-export AIRTIME_GEMX_PYTHON=/path/to/sp-gem/bin/python
+export AIRTIME_GEMX_PYTHON=/path/to/torch-env/bin/python
 # Optional: defaults to AIRTIME_GEMX_PYTHON if unset
-export AIRTIME_SAM2_PYTHON=/path/to/sp-gem/bin/python
+export AIRTIME_SAM2_PYTHON=/path/to/torch-env/bin/python
 ```
 
 Verify configuration health:
@@ -64,8 +70,9 @@ make check              # Run all three checks above
 Before submitting any PR that modifies tracking, pose estimation, or 2D/3D fusion:
 
 ```bash
-# Run baseline vs experiment
+# Run baseline vs experiment (including frame-by-frame status & coordinate diff)
 airtime-eval --before runs/baseline --after runs/experiment \
+  --frame-diff \
   --sheet-dir runs/compare_sheets \
   --md runs/compare.md
 ```
