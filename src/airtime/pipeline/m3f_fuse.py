@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import cfg as CFG
+from .. import segments as SEG
 from .. import stage as STG
 from ..cfg import SOMA_JOINT_NAMES
 
@@ -209,6 +210,20 @@ def smooth_in_segs(x, win, segs):
             res[i] = (csum[hi] - csum[lo]) / (hi - lo)
         out[s0:e0+1] = res
     return out
+
+
+def resplit_and_demote_short_runs(
+    tracking: list[dict],
+    min_seg_frames: int,
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """质量门降级后按与 M1 一致的规则重切段，并同步降级不足 ``min_seg_frames`` 的碎段帧（B04）。"""
+    statuses = [f["status"] for f in tracking]
+    new_segs, demoted_short = SEG.split_segments(statuses, min_seg_frames)
+    for k in demoted_short:
+        tracking[k]["status"] = "track_only"
+        tracking[k]["downgraded_from"] = "skeleton"
+        tracking[k]["downgrade_reason"] = "short_run_after_gate"
+    return new_segs, demoted_short
 
 
 # ============================================================================
@@ -849,15 +864,37 @@ def main():
                 print(f"  轻量整体平滑: {lw} 帧加权 ({n_sm} 点)")
 
         # ------------------------------------------------------------------
-        # 第 8 步：**通用质量门**（方案 2.1，放在最后，检查最终骨架）
+        # 第 9 步：**最终残差平滑**（可选，位于质量门之前，确保质量门检查最终骨架 — B05）
+        # ------------------------------------------------------------------
+        if fs_on:
+            fw = max(3, int(fs_sec * fps))
+            R_final = final - j3d_proj          # 最终残差（含对齐 + 逐关节）
+            n_smoothed = 0
+            for si in range(77):
+                for c in range(2):
+                    v = R_final[:, si, c]
+                    ok = np.isfinite(v)
+                    if ok.sum() < 5:
+                        continue
+                    # 段内平滑（按骨架段）
+                    sm = smooth_in_segs(np.where(ok, v, 0.0), fw, segs)
+                    # 只在有值的帧上应用（段外/无效帧保持）
+                    use = ok & np.array([tracking[kk]["status"] == "skeleton"
+                                         for kk in range(n)])
+                    R_final[use, si, c] = sm[use]
+                    n_smoothed += int(use.sum())
+            final = j3d_proj + R_final
+            print(f"  最终残差平滑: {fs_sec}s 窗口 ({n_smoothed} 点)")
+
+        # ------------------------------------------------------------------
+        # 第 10 步：**通用质量门**（放在全部平滑之后，检查最终骨架 — B05）
         #   融合后任何一帧只要有一根骨头长于当帧框高的 max_bone_ratio，
-        #   就降为 track_only 并记录 bad_projection。
-        #   适用于全部视频全部帧，参数在 pipeline.json，无视频编号分支。
+        #   就降为 track_only 并记录 downgrade_reason，同时同步重切段并降级碎段帧（B04）。
         # ------------------------------------------------------------------
         downgraded = []
+        demoted_short = []
+        new_segs_after_gate = None
 
-        # 质量门放在抖动门控**之后**：抖动门控会把关节退回原始投影，
-        # 而原始投影本身在某些帧就撕裂，所以必须检查**最终**骨架。
         if qg_on:
             for k in range(n):
                 if tracking[k]["status"] != "skeleton":
@@ -882,9 +919,8 @@ def main():
             # 真正降级（tracking 状态也改，保持上下游一致）
             for k in downgraded:
                 tracking[k]["status"] = "track_only"
-                if k < len(tracking):
-                    tracking[k]["downgraded_from"] = "skeleton"
-                    tracking[k]["downgrade_reason"] = qg_reason
+                tracking[k]["downgraded_from"] = "skeleton"
+                tracking[k]["downgrade_reason"] = qg_reason
 
             n_skel_before = sum(1 for k in range(n)
                                 if tracking[k]["status"] == "skeleton") + len(downgraded)
@@ -896,39 +932,12 @@ def main():
                 if ratio_dg > qg_warn:
                     print(f"  ⚠ 降级比例 {ratio_dg*100:.2f}% 超过告警阈值 "
                           f"{qg_warn*100:.0f}% → 上游可能有问题，需查根因")
-
-        # ------------------------------------------------------------------
-        # 第 6b 步：**最终残差平滑**（关键修复）
-        #
-        # 实测证明：final = proj_aligned + resid_cont 里，
-        # 逐帧独立拟合的 proj_aligned 自带高频噪声，
-        # 前面的「平滑 resid」无法消除它。
-        #
-        # 离线验证（p1_test_smooth_windows.py）：
-        #   对 (final - j3d_proj) 这个最终残差再做一次平滑，
-        #   0.2s 窗口就能把抖动从 6.64% 降到 2.92%（GEM 原始 2.69%）。
-        #
-        # 所以在最终的 fused 骨架上直接平滑一次。
-        # ------------------------------------------------------------------
-        if fs_on:
-            fw = max(3, int(fs_sec * fps))
-            R_final = final - j3d_proj          # 最终残差（含对齐 + 逐关节）
-            n_smoothed = 0
-            for si in range(77):
-                for c in range(2):
-                    v = R_final[:, si, c]
-                    ok = np.isfinite(v)
-                    if ok.sum() < 5:
-                        continue
-                    # 段内平滑（按骨架段）
-                    sm = smooth_in_segs(np.where(ok, v, 0.0), fw, segs)
-                    # 只在有值的帧上应用（段外/无效帧保持）
-                    use = ok & np.array([tracking[kk]["status"] == "skeleton"
-                                         for kk in range(n)])
-                    R_final[use, si, c] = sm[use]
-                    n_smoothed += int(use.sum())
-            final = j3d_proj + R_final
-            print(f"  最终残差平滑: {fs_sec}s 窗口 ({n_smoothed} 点)")
+                # B04：降级后同步重切段并降级不足 min_seg_frames 的碎段帧
+                new_segs_after_gate, demoted_short = resplit_and_demote_short_runs(
+                    tracking, min_seg_frames
+                )
+                if demoted_short:
+                    print(f"  碎段同步降级: {len(demoted_short)} 帧 (< {min_seg_frames} 帧)")
 
         # ---- 统计 & 输出 ----
         n_fused_f = 0
@@ -964,8 +973,12 @@ def main():
                 if tf.get("real_time_s") is not None:
                     extra_t["real_t"] = tf.get("real_time_s")
             if st != "skeleton":
+                dg_extra = {}
+                if tracking[k].get("downgrade_reason"):
+                    dg_extra["downgrade_reason"] = tracking[k]["downgrade_reason"]
                 frames_out.append({"i": k, "t": round(k/fps, 3), **extra_t,
-                                   "status": st, "joints": None, "sources": None})
+                                   "status": st, **dg_extra,
+                                   "joints": None, "sources": None})
                 continue
             joints, sources = {}, {}
             for name in BODY_JOINTS:
@@ -979,7 +992,7 @@ def main():
                     sources[name] = "none"
             frames_out.append({"i": k, "t": round(k/fps, 3), **extra_t,
                                "status": st, "joints": joints, "sources": sources,
-                               "quality": ("bad_projection"
+                               "quality": ("proj_bone_long"
                                            if k in bad_frames else "ok")})
 
         meta_doc = None
@@ -1014,13 +1027,15 @@ def main():
                 "fused_ratio_fusable": round(n_fused_f/n_total_f*100, 1) if n_total_f else 0.0,
                 "swap_rejected": int(n_swap),
                 "bone_rollback": int(n_rollback),
-                "bad_projection_frames": sorted(int(x) for x in bad_frames),
-                "n_bad_projection": len(bad_frames),
+                "proj_bone_long_frames": sorted(int(x) for x in bad_frames),
+                "n_proj_bone_long": len(bad_frames),
                 "quality_gate": {
                     "enabled": bool(qg_on),
                     "max_bone_ratio": qg_max_ratio,
                     "downgraded_frames": [int(x) for x in downgraded],
                     "n_downgraded": len(downgraded),
+                    "short_run_demoted_frames": [int(x) for x in demoted_short],
+                    "n_short_run_demoted": len(demoted_short),
                 },
                 "n_fusable_joints": len(FUSABLE),
             },
@@ -1028,29 +1043,25 @@ def main():
         (out / "skeleton" / f"{vid}.json").write_text(
             json.dumps(skel, ensure_ascii=False), encoding="utf-8")
 
-        # 降级后把 tracking.json 也回写，保证上下游一致（实践第 3 条要求）
-        if downgraded:
+        # 降级后把 tracking.json 与 segments.json 回写，保证三份产物一致（B04）
+        if downgraded or demoted_short:
             trk_new = out / "tracking" / f"{vid}.json"
             trk_new.write_text(json.dumps(tracking, ensure_ascii=False),
                                encoding="utf-8")
-            # segments 也要重算（去掉降级的帧）
             seg_doc_p = out / "segments" / f"{vid}.json"
             if seg_doc_p.exists():
                 sd = json.load(open(seg_doc_p, encoding="utf-8"))
-                new_segs = []
-                k = 0
-                while k < n:
-                    if tracking[k]["status"] == "skeleton":
-                        s0 = k
-                        while k < n and tracking[k]["status"] == "skeleton":
-                            k += 1
-                        if k - s0 >= min_seg_frames:
-                            new_segs.append({"start": s0, "end": k-1,
-                                             "frames": k-s0,
-                                             "t_start": round(s0/fps, 3),
-                                             "t_end": round((k-1)/fps, 3)})
-                    else:
-                        k += 1
+                segs_final = new_segs_after_gate or []
+                new_segs = [
+                    {
+                        "start": int(s0),
+                        "end": int(e0),
+                        "frames": int(e0 - s0 + 1),
+                        "t_start": round(s0 / fps, 3),
+                        "t_end": round(e0 / fps, 3),
+                    }
+                    for s0, e0 in segs_final
+                ]
                 sd["segments"] = new_segs
                 sd.setdefault("stats", {})["skeleton"] = sum(
                     1 for f2 in tracking if f2["status"] == "skeleton")
@@ -1062,7 +1073,7 @@ def main():
         print(f"  骨架帧: {st['skeleton_frames']}/{n}, "
               f"融合率 {st['fused_ratio_fusable']}%, "
               f"骨长回退 {st['bone_rollback']}, "
-              f"投影异常 {st['n_bad_projection']} 帧")
+              f"投影骨长异常 {st['n_proj_bone_long']} 帧")
         st["sec"] = round(_time.time() - _t_vid, 1)
         stage_res.record_ok(vid, st)
 
