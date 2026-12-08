@@ -111,20 +111,17 @@ def _leaf_keys(obj: object, prefix: str = "") -> list[str]:
 
 
 def test_pipeline_config_keys_are_consumed_by_code() -> None:
-    """H02：校验 pipeline.json 中每个核心配置键均在 src/airtime/ 中被读取。"""
+    """H02：校验 pipeline.json 与 style.json 中全部非注释配置键均在 src/airtime/ 中被读取。"""
     src_text = "\n".join(
         p.read_text(encoding="utf-8")
         for p in sorted((cfg.REPO_ROOT / "src" / "airtime").rglob("*.py"))
     )
-    doc = cfg.load_pipeline_config(use_cache=False)
-    # 待后续 PR 消费的键：m8_render.color.* 在 PR-5(#10)
-    deferred_prefixes = ("m8_render.color.",)
-    missing: list[str] = []
-    for full_path in _leaf_keys(doc):
-        if any(full_path.startswith(dp) for dp in deferred_prefixes):
-            continue
-        leaf = full_path.split(".")[-1]
-        tokens = (f'"{leaf}"', f"'{leaf}'", f'.{leaf}"', f".{leaf}'")
-        if not any(t in src_text for t in tokens):
-            missing.append(full_path)
-    assert missing == [], f"以下配置键未被代码读取: {missing}"
+    for cfg_name in ("pipeline.json", "style.json"):
+        doc = cfg.load_config(cfg_name, use_cache=False)
+        missing: list[str] = []
+        for full_path in _leaf_keys(doc):
+            leaf = full_path.split(".")[-1]
+            tokens = (f'"{leaf}"', f"'{leaf}'", f'.{leaf}"', f".{leaf}'")
+            if not any(t in src_text for t in tokens):
+                missing.append(f"{cfg_name}:{full_path}")
+        assert missing == [], f"以下配置键未被代码读取: {missing}"
