@@ -1,6 +1,7 @@
 """Airtime 精确时序契约（PTS / VFR 检测 / 慢放倍率 / 物理时间换算）单测。"""
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import cv2
@@ -74,6 +75,7 @@ def test_vfr_detection_and_nearest_source_frame_mapping() -> None:
     assert c["frames"][7]["source_pts_s"] == pytest.approx(0.236, abs=1e-6)
 
 
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
 def test_probe_source_timeline_on_real_mp4(tmp_path: Path) -> None:
     mp4 = tmp_path / "tiny.mp4"
     writer = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (64, 64))
