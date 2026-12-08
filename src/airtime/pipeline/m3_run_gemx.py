@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""GEM-X 单段推理（必须在 sp-gem 环境里运行，即 torch 可用）。
+"""GEM-X 单段推理子进程脚本（运行在含 torch + CUDA 的独立解释器环境中）。
 
 由 m3_gemx.py 通过 subprocess 调用，不直接 import 到主流程，
-因为主流程环境（.venv-p1）没有 torch。
+以隔离轻量化 2D 主流程与重型 torch/CUDA 依赖。
 
 用法：
     python m3_run_gemx.py --clip clip.mp4 --bbx bbx.npy --out result.pt \
@@ -77,7 +77,7 @@ def main() -> int:
             (0, n_frames - 1), [b[None] for b in B], empty,
             [b[None] for b in B],
             [np.ones(1, np.float32) for _ in range(n_frames)],
-            ["provided_by_ski_professor"] * n_frames)
+            ["provided_by_airtime"] * n_frames)
 
     cfg = copy.deepcopy(cfg0)
     cfg.setdefault("camera", {})["mode"] = a.camera

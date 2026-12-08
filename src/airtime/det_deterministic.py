@@ -1,33 +1,15 @@
 """
 确定性补丁：让 M1（YOLOX 检测）和 M2（RTMPose 2D）跨进程可复现。
 
-问题实测（2026-11-23）：
-  同一 clip、同一模型、同一个进程内连续调用两次 → 完全 bit-identical（10/10）
-  但两个独立进程各跑一遍 → boxes 最大差 0.01–0.03 px、kpts 最大差 0.5–13 px、
-  scores 最大差 0.003。这就是「同一视频跑两次骨架不一样」的源头。
+根因：rtmlib 用 `ort.InferenceSession(model, providers=[...])` 创建会话时，
+默认情况下 onnxruntime CUDA EP 把 cuDNN 卷积算法交给基准搜索（`EXHAUSTIVE`），
+选中的算法受 GPU 当时状态影响，导致跨进程浮点归约顺序变化。
 
-根因：rtmlib 用 `ort.InferenceSession(model, providers=[...])` 创建会话，
-没给 session_options。默认情况下 onnxruntime CUDA EP 把 cuDNN 卷积算法
-交给基准搜索（cudnn_conv_algo_search 默认 EXHAUSTIVE），选中的算法依赖
-当时 GPU 的显存/时钟状态，浮点归约顺序就变了。
-
-修法：只改这一项 —— `cudnn_conv_algo_search = HEURISTIC`（不跑基准搜索，
-同一输入必得同一算法）。
-
-**为什么只改这一项**（最小改动原则，做了消融实验）：
-  V0 默认            → 跨进程不一致（boxes 差 0.021、kpts 差 0.549）
-  V1 只 HEURISTIC    → **跨进程完全一致** ✓
-  V2 只单线程         → 仍不一致（kpts 差 13.59）
-  V3 只关 TF32        → 仍不一致（kpts 差 0.516）
-  V4 全套            → 一致 ✓
-
-单线程、关 TF32、关 mem_pattern 都不必要，而且会改变数值路径 ——
-实测全套改动会让 video5 抖动 p95 从 11.16 涨到 16.15、video7 从 8.93 涨到
-10.02、video8 从 6.30 涨到 7.75，属于对已验收结果的回退。
-所以这里**只开 cudnn_conv_algo_search=HEURISTIC**，其余保持默认。
+修法：在 `CUDAExecutionProvider` 选项中显式设置 `cudnn_conv_algo_search = HEURISTIC`，
+保证同一输入跨进程必得同一卷积算法与逐位一致的 2D 框和关键点输出，同时保留其余默认性能选项。
 
 用法（在 M1/M2 建模型之前调用）：
-    import det_deterministic as DET
+    from airtime import det_deterministic as DET
     DET.patch_rtmlib()
 """
 import functools

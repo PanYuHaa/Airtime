@@ -201,29 +201,9 @@ def main():
         print(f"  编码 {info['coded_w']}x{info['coded_h']}  旋转 {info['rotation']}°  "
               f"显示 {info['disp_w']}x{info['disp_h']}  {info['fps']:.1f}fps", flush=True)
 
-        # 短边 = 1080 的表达（竖屏 1080x1920，横屏 1920x1080）
-        #
-        # HDR 处理（关键）：iPhone 的 HLG HDR（bt2020 + arib-std-b67 + 10bit）
-        # 如果直接 `format=yuv420p` 转 8bit，等于把 HDR 数据当 SDR 用 ——
-        # 结果是一大片灰白的雪、人物轮廓糊掉，看不清。
-        # 【2026-11-23 定稿】给模型的输入**保持现状，不做色调映射**。
-        # 参考实测 3 条 HLG（IMG_2617 / IMG_2606 / IMG_2451，各约 40 帧，
-        # 跑 YOLOX + RTMPose-X）：
-        #   A 不做映射(现状)  关键点置信度 0.794 / 0.665 / 0.769
-        #   C 只换原色+矩阵    0.763 / 0.672 / 0.760
-        #   H mobius npl1000  0.761 / 0.661 / 0.771
-        #   M mobius npl100   0.730 / 0.645 / 0.745
-        #   R reinhard        0.759 / 0.665 / 0.770
-        #   检出率五种方案完全相同；置信度差 ≤0.03，不做映射往往最高。
-        # 原因：iPhone 的 HLG 设计上「当 SDR 显示也基本正常」，
-        #      模型看到的画面并没有坏到影响识别。
-        # 已验收的 12 条（其中 5 条也是 HLG）就是按不做映射跑通的，不受影响。
-        #
-        # 「人看着发灰/过曝」是**播放器显示**的问题（重编码丢了色彩标签），
-        # 已在渲染层解决：见 m8_overlay.py（产出视频跟随原片格式）。
-        #
-        # 但 PQ(smpte2084) 不同 —— 它不向下兼容，当普通视频看是错的，
-        # 必须先色调映射再进模型。现有素材里没有 PQ，规则保留。
+        # 模型输入色彩策略由 configs/pipeline.json (m0_preprocess.hdr) 决定：
+        # HLG 向下兼容直接送入模型；PQ 需先做色调映射再送入模型；
+        # 面向人眼的 HDR/SDR 渲染策略由 m8_overlay.py 独立处理。
         tr_kind = (
             "pq" if info.get("hdr_transfer") == "smpte2084"
             else "hlg" if info.get("hdr")

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-逐帧 2D（RTMPose-X Halpe26）
+逐帧 2D 关键点估计（RTMPose-X Halpe26）
 
-要求：
-  - 只在 skeleton 段上跑
-  - 用 T1.2 的框
-  - 含倒立时旋转画面重新识别（复用 A 版本 v2 的思路）
-  - **不做平滑、不补点**（留给融合）
+设计原则：
+  - 仅在 M1 判定的 skeleton 帧上执行
+  - 使用 M1 输出的目标边界框
+  - 倒立或大幅倾斜时按配置旋转画面重识别
+  - 不做时间平滑或补点（留给 M3F 融合阶段统一处理）
 
-输出：pose2d.npz
+输出：pose2d/<vid>.npz
   kpts   [T,26,2]  整段帧序，无结果填 NaN
   scores [T,26]
 """
@@ -37,7 +37,7 @@ def _resolve_rtmpose_model() -> str:
     return HALPE26_URL
 
 
-# Halpe26 关节名（与 A 版本一致）
+# Halpe26 26 个关节点名称定义
 NAMES26 = ["nose", "left_eye", "right_eye", "left_ear", "right_ear",
            "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
            "left_wrist", "right_wrist", "left_hip", "right_hip",
