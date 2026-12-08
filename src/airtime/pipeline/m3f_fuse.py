@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import cfg as CFG
+from .. import stage as STG
 from ..cfg import SOMA_JOINT_NAMES
 
 # ============================================================================
@@ -267,10 +268,10 @@ def main():
     gem_dir = out / "gem"
     if not gem_dir.exists():
         print("  x 无 gem 目录")
-        return
+        return 1
 
     only = [x for x in a.only.split(",") if x]
-    results = {}
+    stage_res = STG.StageResult()
 
     for vid_dir in sorted(gem_dir.iterdir()):
         if not vid_dir.is_dir():
@@ -282,6 +283,7 @@ def main():
         trk_p = out / "tracking" / f"{vid}.json"
         p2d_p = out / "pose2d" / f"{vid}.npz"
         if not (trk_p.exists() and p2d_p.exists()):
+            stage_res.record_fail(vid, "缺少 tracking.json 或 pose2d.npz")
             continue
 
         import time as _time
@@ -980,9 +982,18 @@ def main():
                                "quality": ("bad_projection"
                                            if k in bad_frames else "ok")})
 
+        meta_doc = None
+        meta_path = out / "meta" / f"{vid}.json"
+        if meta_path.is_file():
+            try:
+                meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta_doc = None
+
         skel = {
             "video": vid, "frames": n, "fps": fps,
             "time_contract": tc_doc.get("summary") if isinstance(tc_doc, dict) else None,
+            "target_suspect": meta_doc.get("target_suspect") if isinstance(meta_doc, dict) else None,
             "joint_names": BODY_JOINTS,
             "joint_map": JOINT_MAP,
             "config": cfg,
@@ -1053,12 +1064,11 @@ def main():
               f"骨长回退 {st['bone_rollback']}, "
               f"投影异常 {st['n_bad_projection']} 帧")
         st["sec"] = round(_time.time() - _t_vid, 1)
-        results[vid] = st
+        stage_res.record_ok(vid, st)
 
-    (out / "fusion_stats.json").write_text(
-        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n完成 {len(results)} 条")
+    print(f"\n完成 {len(stage_res.ok)} 条")
+    return STG.finish("fusion", out, stage_res, require_nonempty=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

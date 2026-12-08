@@ -16,6 +16,7 @@ from pathlib import Path
 import cv2
 
 from .. import cfg as CFG
+from .. import stage as STG
 
 # SOMA 骨骼连线（26 关节，**大写名，和 skeleton.json 的 joint_names 一致**）
 # 2026-11-20 修复：原版用小写名（hips/spine1/l_arm…），
@@ -87,10 +88,14 @@ def main():
     out = Path(a.out)
     (out / "render").mkdir(parents=True, exist_ok=True)
 
-    index = json.load(open(pkg / "index.json", encoding="utf-8"))
+    index_p = pkg / "index.json"
+    if not index_p.is_file():
+        print(f"  x 缺少 {index_p}")
+        return 1
+    index = json.load(open(index_p, encoding="utf-8"))
     only = [x for x in a.only.split(",") if x]
 
-    results = {}
+    stage_res = STG.StageResult()
 
     for vid in sorted(index):
         if only and vid not in only:
@@ -103,6 +108,7 @@ def main():
 
         if not (skel_p.exists() and trk_p.exists() and video.exists()):
             print(f"  x {vid}: 缺输入")
+            stage_res.record_fail(vid, "缺少 skeleton / tracking / clip 输入")
             continue
 
         skel = json.load(open(skel_p, encoding="utf-8"))
@@ -230,22 +236,24 @@ def main():
         tmp.unlink(missing_ok=True)
 
         if r.returncode != 0:
-            print(f"  x {vid}: ffmpeg 失败 {r.stderr[-200:]}")
+            err = r.stderr[-200:]
+            print(f"  x {vid}: ffmpeg 失败 {err}")
+            stage_res.record_fail(vid, f"ffmpeg 失败: {err}")
             continue
 
         sz = (dst / "overlay.mp4").stat().st_size / 1024**2
         print(f"  ✓ {vid}: {n_skel_drawn}/{n} 帧骨架, "
               f"{n_lines_drawn} 条线  {sz:.1f}MB", flush=True)
-        results[vid] = {"frames": n, "skeleton_drawn": n_skel_drawn,
-                        "lines_drawn": n_lines_drawn,
-                        "mb": round(sz, 1),
-                        "sec": round(time.time() - _t_vid, 1)}
+        stage_res.record_ok(vid, {
+            "frames": n, "skeleton_drawn": n_skel_drawn,
+            "lines_drawn": n_lines_drawn,
+            "mb": round(sz, 1),
+            "sec": round(time.time() - _t_vid, 1),
+        })
 
-    (out / "render_stats.json").write_text(
-        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print(f"\n完成 {len(results)} 条")
+    print(f"\n完成 {len(stage_res.ok)} 条")
+    return STG.finish("render", out, stage_res, require_nonempty=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
