@@ -31,6 +31,15 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _get_proj_bone_long_count(fus_m: dict[str, Any]) -> int | None:
+    """读取异常投影骨长帧数，同时兼容新键 ``n_proj_bone_long`` 与旧键 ``n_bad_projection``。"""
+    if "n_proj_bone_long" in fus_m and fus_m["n_proj_bone_long"] is not None:
+        return int(fus_m["n_proj_bone_long"])
+    if "n_bad_projection" in fus_m and fus_m["n_bad_projection"] is not None:
+        return int(fus_m["n_bad_projection"])
+    return None
+
+
 def compute_skeleton_jitter(
     frames_data: list[dict[str, Any]],
     tracking: list[dict[str, Any]] | None = None,
@@ -180,6 +189,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         valid_secs = [float(v) for v in stage_sec.values() if v is not None]
         total_sec = round(sum(valid_secs), 1) if valid_secs else None
 
+        n_proj_long = _get_proj_bone_long_count(fus_m)
         skel_ratio = round(skel_frames / frames * 100.0, 1) if frames > 0 else 0.0
         videos[vid] = {
             "frames": frames,
@@ -190,7 +200,8 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
             "pose2d_mean_conf": p2d_m.get("mean_conf"),
             "fused_ratio_pct": fus_m.get("fused_ratio_fusable"),
             "bone_rollback": fus_m.get("bone_rollback"),
-            "n_bad_projection": fus_m.get("n_bad_projection"),
+            "n_bad_projection": n_proj_long,
+            "n_proj_bone_long": n_proj_long,
             "jitter_p50_pct": jitter_p50,
             "jitter_p95_pct": jitter_p95,
             "jitter_samples": jitter_samples,
@@ -279,6 +290,209 @@ def compare_runs(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
         "per_video": per_video,
         "regressions": regressions,
     }
+
+
+_VOLATILE_TOP_KEYS = frozenset({"sec", "upstream", "gem_blocks", "hash", "file_hash"})
+
+
+def _compare_frame_list_statuses(
+    before_list: list[dict[str, Any]] | None,
+    after_list: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """逐帧对比 status 列表，返回差异帧明细与状态转移计数。"""
+    if not isinstance(before_list, list) or not isinstance(after_list, list):
+        return [], {}
+    b_map = {int(item["i"]): item for item in before_list if isinstance(item, dict) and "i" in item}
+    a_map = {int(item["i"]): item for item in after_list if isinstance(item, dict) and "i" in item}
+    changes: list[dict[str, Any]] = []
+    transitions: dict[str, int] = {}
+    for idx in sorted(set(b_map).union(a_map)):
+        bf = b_map.get(idx)
+        af = a_map.get(idx)
+        bs = bf.get("status") if isinstance(bf, dict) else "<missing>"
+        as_ = af.get("status") if isinstance(af, dict) else "<missing>"
+        if bs != as_:
+            tr = f"{bs}->{as_}"
+            transitions[tr] = transitions.get(tr, 0) + 1
+            entry: dict[str, Any] = {"i": idx, "before": bs, "after": as_}
+            br = bf.get("downgrade_reason") if isinstance(bf, dict) else None
+            ar = af.get("downgrade_reason") if isinstance(af, dict) else None
+            if br is not None or ar is not None:
+                entry["before_reason"] = br
+                entry["after_reason"] = ar
+            changes.append(entry)
+    return changes, transitions
+
+
+def _compare_skeleton_video(
+    before_dir: Path,
+    after_dir: Path,
+    vid: str,
+) -> dict[str, Any]:
+    """对单个视频做逐帧状态、骨架坐标、切段与元数据差异对比。"""
+    b_trk = _read_json(before_dir / "tracking" / f"{vid}.json")
+    a_trk = _read_json(after_dir / "tracking" / f"{vid}.json")
+    b_skel = _read_json(before_dir / "skeleton" / f"{vid}.json")
+    a_skel = _read_json(after_dir / "skeleton" / f"{vid}.json")
+    b_seg = _read_json(before_dir / "segments" / f"{vid}.json")
+    a_seg = _read_json(after_dir / "segments" / f"{vid}.json")
+
+    trk_changes, trk_trans = _compare_frame_list_statuses(b_trk, a_trk)
+    b_frames = b_skel.get("frames_data", []) if isinstance(b_skel, dict) else []
+    a_frames = a_skel.get("frames_data", []) if isinstance(a_skel, dict) else []
+    skel_changes, skel_trans = _compare_frame_list_statuses(b_frames, a_frames)
+
+    b_map = {int(f["i"]): f for f in b_frames if isinstance(f, dict) and "i" in f}
+    a_map = {int(f["i"]): f for f in a_frames if isinstance(f, dict) and "i" in f}
+
+    coord_diffs: list[float] = []
+    coord_exact = True
+    joint_key_mismatch = 0
+    for idx in sorted(set(b_map).intersection(a_map)):
+        bf, af = b_map[idx], a_map[idx]
+        if bf.get("status") != "skeleton" or af.get("status") != "skeleton":
+            continue
+        bj = bf.get("joints") or {}
+        aj = af.get("joints") or {}
+        if set(bj.keys()) != set(aj.keys()):
+            coord_exact = False
+            joint_key_mismatch += 1
+            continue
+        for jname, bp in bj.items():
+            ap_ = aj[jname]
+            if bp != ap_:
+                coord_exact = False
+            if (
+                isinstance(bp, (list, tuple))
+                and isinstance(ap_, (list, tuple))
+                and len(bp) >= 2
+                and len(ap_) >= 2
+            ):
+                dx = float(ap_[0]) - float(bp[0])
+                dy = float(ap_[1]) - float(bp[1])
+                if math.isfinite(dx) and math.isfinite(dy):
+                    coord_diffs.append(math.hypot(dx, dy))
+
+    if coord_diffs:
+        arr = np.asarray(coord_diffs, dtype=np.float64)
+        coord_max = round(float(arr.max()), 6)
+        coord_p95 = round(float(np.percentile(arr, 95)), 6)
+    else:
+        coord_max = 0.0
+        coord_p95 = 0.0
+
+    b_segs = b_seg.get("segments") if isinstance(b_seg, dict) else b_seg
+    a_segs = a_seg.get("segments") if isinstance(a_seg, dict) else a_seg
+    segments_identical = b_segs == a_segs
+
+    meta_changed_keys: set[str] = set()
+    if isinstance(b_skel, dict) and isinstance(a_skel, dict):
+        for k in set(b_skel.keys()).union(a_skel.keys()):
+            if k in _VOLATILE_TOP_KEYS or k == "frames_data":
+                continue
+            if b_skel.get(k) != a_skel.get(k):
+                meta_changed_keys.add(f"skeleton.{k}")
+    if isinstance(b_seg, dict) and isinstance(a_seg, dict):
+        for k in set(b_seg.keys()).union(a_seg.keys()):
+            if k in _VOLATILE_TOP_KEYS or k == "segments":
+                continue
+            if b_seg.get(k) != a_seg.get(k):
+                meta_changed_keys.add(f"segments.{k}")
+
+    frame_meta_keys: set[str] = set()
+    for idx in sorted(set(b_map).intersection(a_map)):
+        bf, af = b_map[idx], a_map[idx]
+        for k in set(bf.keys()).union(af.keys()):
+            if k in ("i", "t", "status", "joints"):
+                continue
+            if bf.get(k) != af.get(k):
+                frame_meta_keys.add(f"frame.{k}")
+    meta_changed_keys.update(frame_meta_keys)
+
+    data_identical = (
+        not trk_changes
+        and not skel_changes
+        and segments_identical
+        and coord_exact
+        and joint_key_mismatch == 0
+        and len(b_frames) == len(a_frames)
+    )
+    return {
+        "frames_before": len(b_frames),
+        "frames_after": len(a_frames),
+        "data_identical": data_identical,
+        "segments_identical": segments_identical,
+        "coord_exact_match": coord_exact and joint_key_mismatch == 0,
+        "coord_max_abs_px": coord_max,
+        "coord_p95_abs_px": coord_p95,
+        "joint_key_mismatch_frames": joint_key_mismatch,
+        "tracking_status_change_count": len(trk_changes),
+        "tracking_transitions": trk_trans,
+        "tracking_status_changes": trk_changes,
+        "skeleton_status_change_count": len(skel_changes),
+        "skeleton_transitions": skel_trans,
+        "skeleton_status_changes": skel_changes,
+        "meta_changed_keys": sorted(meta_changed_keys),
+    }
+
+
+def compare_frame_diffs(
+    before_dir: Path,
+    after_dir: Path,
+    common_videos: list[str],
+) -> dict[str, Any]:
+    """对所有共有视频执行逐帧状态、坐标与切段回归对比。"""
+    per_video: dict[str, dict[str, Any]] = {}
+    all_identical = True
+    for vid in common_videos:
+        res = _compare_skeleton_video(before_dir, after_dir, vid)
+        per_video[vid] = res
+        if not res["data_identical"]:
+            all_identical = False
+    return {
+        "all_data_identical": all_identical,
+        "per_video": per_video,
+    }
+
+
+def format_frame_diff_markdown(frame_diff: dict[str, Any], *, max_detail_frames: int = 30) -> str:
+    """将逐帧状态与坐标对比格式化为 Markdown。"""
+    lines = [
+        "### 逐帧状态与坐标对比",
+        "",
+        f"- 整体数据一致：`{'✅ 逐字节一致' if frame_diff['all_data_identical'] else '⚠ 存在差异'}`",
+        "",
+        "| 视频 | 数据一致 | tracking 状态变化 | skeleton 状态变化 | 切段一致 | 最大坐标差(px) | 元数据变更键 |",
+        "| :-- | :-- | --: | --: | :-- | --: | :-- |",
+    ]
+    detail_blocks: list[str] = []
+    for vid, d in frame_diff["per_video"].items():
+        ident = "✅ 一致" if d["data_identical"] else "⚠ 变化"
+        seg_ok = "✅" if d["segments_identical"] else "⚠"
+        meta_str = ", ".join(f"`{k}`" for k in d["meta_changed_keys"]) if d["meta_changed_keys"] else "-"
+        lines.append(
+            f"| `{vid}` | {ident} | {d['tracking_status_change_count']} | {d['skeleton_status_change_count']} "
+            f"| {seg_ok} | {d['coord_max_abs_px']:.4f} | {meta_str} |"
+        )
+        if d["skeleton_status_changes"] or d["tracking_status_changes"]:
+            detail_blocks.append(f"\n**`{vid}` 逐帧状态变化明细**：")
+            if d["skeleton_transitions"]:
+                tr_s = ", ".join(f"`{k}`×{v}" for k, v in sorted(d["skeleton_transitions"].items()))
+                detail_blocks.append(f"- skeleton 转移：{tr_s}")
+            if d["tracking_transitions"]:
+                tr_t = ", ".join(f"`{k}`×{v}" for k, v in sorted(d["tracking_transitions"].items()))
+                detail_blocks.append(f"- tracking 转移：{tr_t}")
+            shown = d["skeleton_status_changes"][:max_detail_frames]
+            for ch in shown:
+                reason = ""
+                if ch.get("after_reason"):
+                    reason = f" (reason={ch['after_reason']})"
+                detail_blocks.append(f"  - f={ch['i']}: `{ch['before']}` → `{ch['after']}`{reason}")
+            extra = len(d["skeleton_status_changes"]) - len(shown)
+            if extra > 0:
+                detail_blocks.append(f"  - ...（其余 {extra} 帧略）")
+    lines.extend(detail_blocks)
+    return "\n".join(lines)
 
 
 def _fmt(val: Any, suffix: str = "", signed: bool = False) -> str:
@@ -501,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("run_dir", nargs="?", help="单次运行输出目录（如 runs/smoke_cli_fix）")
     ap.add_argument("--before", help="改动前的基线输出目录")
     ap.add_argument("--after", help="改动后的实验输出目录")
+    ap.add_argument("--frame-diff", action="store_true", help="对比模式下启用逐帧状态、坐标与切段差异报告")
     ap.add_argument("--sheet-dir", help="导出关键帧目检拼图的目录（有 overlay.mp4 时自动生成）")
     ap.add_argument("--sheet-frames", type=int, default=6, help="每张目检拼图抽取的关键帧数（默认 6）")
     ap.add_argument("--json", dest="json_out", help="将结构化结果写入 JSON 文件")
@@ -514,6 +729,8 @@ def main(argv: list[str] | None = None) -> int:
         before_rep = evaluate_run(before_path)
         after_rep = evaluate_run(after_path)
         result: dict[str, Any] = compare_runs(before_rep, after_rep)
+        if args.frame_diff:
+            result["frame_diff"] = compare_frame_diffs(before_path, after_path, result["common_videos"])
         if args.sheet_dir:
             sdir = Path(args.sheet_dir)
             for vid in result["common_videos"]:
@@ -524,6 +741,8 @@ def main(argv: list[str] | None = None) -> int:
                     sheets[vid] = str(out_img)
             result["visual_sheets"] = sheets
         md_text = format_compare_markdown(result)
+        if args.frame_diff:
+            md_text += "\n\n" + format_frame_diff_markdown(result["frame_diff"])
     elif args.run_dir:
         run_path = Path(args.run_dir)
         result = evaluate_run(run_path)

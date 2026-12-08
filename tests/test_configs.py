@@ -38,3 +38,21 @@ def test_validate_pipeline_config_rejects_bad_scale_range() -> None:
     bad["m3f_fusion"]["rigid_align"]["scale_max"] = 1.0
     errs = validator.validate_pipeline_config(bad)
     assert any("scale_min" in e for e in errs)
+
+
+def test_validate_pipeline_config_rejects_unknown_keys() -> None:
+    validator = _load_validator()
+    bad = cfg.load_pipeline_config()
+    bad["m1_track"]["typo_param"] = 123
+    bad["unknown_top_section"] = {}
+    errs = validator.validate_pipeline_config(bad)
+    assert any("m1_track.typo_param" in e and "unknown key" in e for e in errs)
+    assert any("unknown_top_section" in e and "unknown key" in e for e in errs)
+
+
+def test_validate_style_config_rejects_unknown_keys() -> None:
+    validator = _load_validator()
+    bad = cfg.load_config("style.json")
+    bad["skeleton"]["bogus_color"] = "#FFFFFF"
+    errs = validator.validate_style_config(bad)
+    assert any("skeleton.bogus_color" in e and "unknown key" in e for e in errs)

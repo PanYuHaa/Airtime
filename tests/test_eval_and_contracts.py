@@ -164,3 +164,65 @@ def test_render_visual_and_compare_sheets(tmp_path: Path) -> None:
     assert cmp_img is not None and cmp_img.is_file()
     img_c = cv2.imdecode(np.frombuffer(cmp_img.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
     assert img_c is not None and img_c.shape[0] == 120 * 2 and img_c.shape[1] == 160 * 4
+
+
+def test_eval_accepts_both_old_and_new_proj_bone_long_keys(tmp_path: Path) -> None:
+    before_dir = tmp_path / "before"
+    after_dir = tmp_path / "after"
+    _write_fake_run(before_dir, "clip_a", skel_count=10, jitter_amp=1.0, bad_proj=1, m3_sec=10.0)
+    _write_fake_run(after_dir, "clip_a", skel_count=10, jitter_amp=1.0, bad_proj=0, m3_sec=10.0)
+    # 模拟 PR-4 之后的新统计键名 n_proj_bone_long
+    (after_dir / "fusion_stats.json").write_text(
+        json.dumps({"clip_a": {"fused_ratio_fusable": 45.0, "bone_rollback": 5, "n_proj_bone_long": 3, "sec": 0.1}}),
+        encoding="utf-8",
+    )
+    rep_b = airtime_eval.evaluate_run(before_dir)
+    rep_a = airtime_eval.evaluate_run(after_dir)
+    assert rep_b["videos"]["clip_a"]["n_proj_bone_long"] == 1
+    assert rep_a["videos"]["clip_a"]["n_proj_bone_long"] == 3
+    cmp = airtime_eval.compare_runs(rep_b, rep_a)
+    assert cmp["per_video"]["clip_a"]["delta"]["n_bad_projection"] == 2
+
+
+def test_compare_frame_diffs_identical_and_changed(tmp_path: Path) -> None:
+    before_dir = tmp_path / "before"
+    after_dir = tmp_path / "after"
+    _write_fake_run(before_dir, "clip_a", skel_count=8, jitter_amp=1.0, bad_proj=0, m3_sec=10.0)
+    _write_fake_run(after_dir, "clip_a", skel_count=8, jitter_amp=1.0, bad_proj=0, m3_sec=12.5)
+    (before_dir / "segments").mkdir(parents=True, exist_ok=True)
+    (after_dir / "segments").mkdir(parents=True, exist_ok=True)
+    (before_dir / "segments" / "clip_a.json").write_text(json.dumps({"segments": [[0, 7]], "sec": 1.0}), encoding="utf-8")
+    (after_dir / "segments" / "clip_a.json").write_text(json.dumps({"segments": [[0, 7]], "sec": 2.0}), encoding="utf-8")
+
+    same = airtime_eval.compare_frame_diffs(before_dir, after_dir, ["clip_a"])
+    assert same["all_data_identical"] is True
+    assert same["per_video"]["clip_a"]["coord_max_abs_px"] == 0.0
+    assert same["per_video"]["clip_a"]["skeleton_status_change_count"] == 0
+
+    # 改动 1 帧状态与 1 帧坐标
+    skel_a = json.loads((after_dir / "skeleton" / "clip_a.json").read_text(encoding="utf-8"))
+    skel_a["frames_data"][7]["status"] = "track_only"
+    skel_a["frames_data"][7]["downgrade_reason"] = "short_run_after_gate"
+    skel_a["frames_data"][2]["joints"]["Hips"] = [103.0, 204.0]
+    skel_a["target_suspect"] = {"flag": False}
+    (after_dir / "skeleton" / "clip_a.json").write_text(json.dumps(skel_a), encoding="utf-8")
+
+    diff = airtime_eval.compare_frame_diffs(before_dir, after_dir, ["clip_a"])
+    assert diff["all_data_identical"] is False
+    v = diff["per_video"]["clip_a"]
+    assert v["skeleton_status_change_count"] == 1
+    assert v["skeleton_transitions"] == {"skeleton->track_only": 1}
+    assert v["coord_max_abs_px"] == pytest.approx(5.0, abs=1e-4)
+    assert "skeleton.target_suspect" in v["meta_changed_keys"]
+
+    md = airtime_eval.format_frame_diff_markdown(diff)
+    assert "skeleton->track_only" in md
+    assert "short_run_after_gate" in md
+
+    # 验证 CLI --frame-diff 路径可执行并写出 JSON
+    out_json = tmp_path / "cmp.json"
+    rc = airtime_eval.main(["--before", str(before_dir), "--after", str(after_dir), "--frame-diff", "--json", str(out_json)])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "frame_diff" in saved
+    assert saved["frame_diff"]["all_data_identical"] is False
