@@ -1,6 +1,6 @@
 """Airtime 全局配置与路径解析。
 
-设计原则：**仓库里没有任何硬编码的绝对路径**。
+设计原则：**仓库里没有任何硬编码的绝对路径或散落的阈值常量**。
 所有路径按下面优先级解析：
 
   1. 环境变量（AIRTIME_MODELS / AIRTIME_CONFIGS / AIRTIME_DATA / AIRTIME_OUTPUT）
@@ -13,11 +13,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 # 仓库根目录：本文件在 src/airtime/cfg.py → 上溯两级
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class ConfigError(KeyError):
+    """配置文件缺失必需配置项时抛出。"""
 
 
 def _dir(env: str, default: Path) -> Path:
@@ -33,6 +39,85 @@ DATA_DIR = _dir("AIRTIME_DATA", REPO_ROOT / "data")
 OUTPUT_DIR = _dir("AIRTIME_OUTPUT", REPO_ROOT / "runs")
 
 
+def default_out() -> Path:
+    """所有流水线阶段统一的默认输出目录。"""
+    return OUTPUT_DIR / "default"
+
+
+# ------------------------------------------------------------------ 配置缓存
+_CONFIG_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def clear_config_cache() -> None:
+    """清空模块级 JSON 配置缓存（主要用于单元测试）。"""
+    _CONFIG_CACHE.clear()
+
+
+def config_path(name: str) -> Path:
+    """取 configs/ 下的文件路径，不存在则报错并给出指引。"""
+    p = CONFIGS_DIR / name
+    if not p.exists():
+        raise FileNotFoundError(
+            f"配置文件缺失: {p}\n"
+            f"  · 确认仓库 configs/ 目录完整\n"
+            f"  · 或设置环境变量 AIRTIME_CONFIGS 指向配置目录"
+        )
+    return p
+
+
+# SOMA 77 关节名表（GEM-X 的关节定义，随仓库分发，不属模型权重）
+SOMA_JOINT_NAMES = CONFIGS_DIR / "joint_names.json"
+
+
+def load_config(name: str, *, use_cache: bool = True) -> dict[str, Any]:
+    """读 configs/ 下的 JSON 配置（默认缓存，避免各阶段重复 IO）。"""
+    if use_cache and name in _CONFIG_CACHE:
+        return _CONFIG_CACHE[name]
+    doc = json.loads(config_path(name).read_text(encoding="utf-8"))
+    if use_cache:
+        _CONFIG_CACHE[name] = doc
+    return doc
+
+
+def load_pipeline_config(*, use_cache: bool = True) -> dict[str, Any]:
+    """主流水线配置：所有阶段的门限都在这里。"""
+    return load_config("pipeline.json", use_cache=use_cache)
+
+
+def load_style_config(*, use_cache: bool = True) -> dict[str, Any]:
+    """可视化样式配置：骨架配色、线宽与 HUD 样式。"""
+    return load_config("style.json", use_cache=use_cache)
+
+
+def load_videos_config() -> dict[str, Any]:
+    """视频清单配置（不缓存，支持动态清单）。"""
+    return load_config("videos.json", use_cache=False)
+
+
+def require(section: str, path: str = "", *, config_name: str = "pipeline.json") -> Any:
+    """按 ``section`` 与点分路径 ``a.b.c`` 严格读取配置值，缺失时抛 ``ConfigError``。"""
+    doc = load_config(config_name)
+    if section not in doc:
+        raise ConfigError(f"{config_name} 缺少配置段 {section}")
+    cur: Any = doc[section]
+    if not path:
+        return cur
+    traversed = section
+    for part in path.split("."):
+        traversed = f"{traversed}.{part}"
+        if not isinstance(cur, dict) or part not in cur:
+            raise ConfigError(f"{config_name} 缺少 {traversed}")
+        cur = cur[part]
+    return cur
+
+
+def _default_sam2_ckpt_name() -> str:
+    try:
+        return str(require("m1_track", "sam2.checkpoint"))
+    except (FileNotFoundError, ConfigError):
+        return "sam2.1_hiera_large.pt"
+
+
 # ------------------------------------------------------------------ 权重
 # 2D 人体检测（YOLOX，rtmlib 使用）
 YOLOX_ONNX = _dir(
@@ -44,15 +129,13 @@ RTMPOSE_ONNX = _dir(
     "AIRTIME_RTMPOSE",
     MODELS_DIR / "rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288.onnx",
 )
-# SAM2（M1 跟踪用的视频分割，统一使用 SAM2.1）
+# SAM2（M1 跟踪用的视频分割，默认文件名取自 configs/pipeline.json）
 SAM2_DIR = _dir("AIRTIME_SAM2", MODELS_DIR / "sam2")
-SAM2_CKPT = _dir("AIRTIME_SAM2_CKPT", MODELS_DIR / "sam2.1_hiera_large.pt")
+SAM2_CKPT = _dir("AIRTIME_SAM2_CKPT", MODELS_DIR / _default_sam2_ckpt_name())
 # GEM-X（M3 三维人体重建）
 GEMX_DIR = _dir("AIRTIME_GEMX", MODELS_DIR / "GEM-X")
-GEMX_CKPT = _dir(
-    "AIRTIME_GEMX_CKPT",
-    MODELS_DIR / "GEM-X" / "checkpoints" / "gem_x.ckpt",
-)
+GEMX_WEIGHTS = GEMX_DIR / "weights"
+GEMX_SOMA = GEMX_DIR / "assets" / "soma"
 
 # 跑 GEM-X 的独立解释器（需要 torch + CUDA，与 2D 那套依赖分开装）
 GEMX_PYTHON = os.environ.get("AIRTIME_GEMX_PYTHON", "")
@@ -79,60 +162,47 @@ def resolve_sam2_config(ckpt: Path) -> str:
     return prefix + suffix
 
 
-# ------------------------------------------------------------------ 配置
-def config_path(name: str) -> Path:
-    """取 configs/ 下的文件路径，不存在则报错并给出指引。"""
-    p = CONFIGS_DIR / name
-    if not p.exists():
-        raise FileNotFoundError(
-            f"配置文件缺失: {p}\n"
-            f"  · 确认仓库 configs/ 目录完整\n"
-            f"  · 或设置环境变量 AIRTIME_CONFIGS 指向配置目录"
-        )
-    return p
-
-
-# SOMA 77 关节名表（GEM-X 的关节定义，随仓库分发，不属模型权重）
-SOMA_JOINT_NAMES = CONFIGS_DIR / "joint_names.json"
-
-
-def load_config(name: str) -> dict:
-    """读 configs/ 下的 JSON 配置。"""
-    return json.loads(config_path(name).read_text(encoding="utf-8"))
-
-
-def load_pipeline_config() -> dict:
-    """主流水线配置：所有阶段的门限都在这里。"""
-    return load_config("pipeline.json")
-
-
-def load_videos_config() -> dict:
-    """视频清单配置。"""
-    return load_config("videos.json")
+def _is_executable_python(spec: str) -> bool:
+    if not spec:
+        return False
+    p = Path(spec).expanduser()
+    if p.is_file() and os.access(p, os.X_OK):
+        return True
+    return shutil.which(spec) is not None
 
 
 # ------------------------------------------------------------------ 自检
 def check_setup(strict: bool = False) -> list[str]:
-    """返回问题列表，空表示就绪。strict=True 时连模型权重一起检查。"""
+    """返回问题列表，空表示就绪。strict=True 时连模型权重、权重目录与 torch 解释器一起检查。"""
     problems: list[str] = []
 
     if not CONFIGS_DIR.is_dir():
         problems.append(f"configs 目录不存在: {CONFIGS_DIR}")
-    try:
-        config_path("pipeline.json")
-    except FileNotFoundError as e:
-        problems.append(str(e))
+    for cfg_name in ("pipeline.json", "style.json"):
+        try:
+            config_path(cfg_name)
+        except FileNotFoundError as e:
+            problems.append(str(e))
 
     if strict:
         for nm, p in (
             ("YOLOX 检测模型", YOLOX_ONNX),
             ("RTMPose 关键点模型", RTMPOSE_ONNX),
             ("SAM2 目录", SAM2_DIR),
+            ("SAM2 权重文件", SAM2_CKPT),
             ("GEM-X 目录", GEMX_DIR),
+            ("GEM-X 权重目录", GEMX_WEIGHTS),
+            ("GEM-X SOMA 资源目录", GEMX_SOMA),
             ("SOMA 关节名表", SOMA_JOINT_NAMES),
         ):
             if not p.exists():
                 problems.append(f"{nm} 不存在: {p}")
+
+        if not _is_executable_python(GEMX_PYTHON):
+            problems.append(
+                "AIRTIME_GEMX_PYTHON 未设置或不可执行"
+                + (f": {GEMX_PYTHON}" if GEMX_PYTHON else "（请指向含 torch + GEM-X 的 Python）")
+            )
     return problems
 
 
@@ -142,6 +212,7 @@ def main() -> int:
     print(f"模型目录  : {MODELS_DIR}")
     print(f"数据目录  : {DATA_DIR}")
     print(f"输出目录  : {OUTPUT_DIR}")
+    print(f"GEM-X Python: {GEMX_PYTHON or '(未设置)'}")
     print()
     probs = check_setup(strict="--strict" in sys.argv)
     if probs:

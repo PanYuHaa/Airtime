@@ -216,20 +216,51 @@ def smooth_in_segs(x, win, segs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(Path.home() / "P1v2_out"))
+    ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
 
-    _P = CFG.load_pipeline_config()
-    cfg = _P["m3f_fusion"]
-    conf_min = cfg["conf_min"]
-    smooth_win_sec = cfg["smooth_window_sec"]
-    swap_ratio = cfg["swap"]["swap_ratio"]
-    do_swap = cfg["swap"]["enabled"]
-    max_gap_sec = cfg.get("max_resid_gap_sec", 0.5)
-    bone_len_tol = cfg.get("bone_len_tolerance", 0.30)
-    overlap_sec = cfg.get("window_overlap_sec", 1.0)
-    fps = _P["m0_preprocess"]["target_fps"]
+    cfg = CFG.require("m3f_fusion")
+    conf_min = float(CFG.require("m3f_fusion", "conf_min"))
+    smooth_win_sec = float(CFG.require("m3f_fusion", "smooth_window_sec"))
+    long_lpf_sec = float(CFG.require("m3f_fusion", "long_lpf_sec"))
+    swap_ratio = float(CFG.require("m3f_fusion", "swap.swap_ratio"))
+    do_swap = bool(CFG.require("m3f_fusion", "swap.enabled"))
+    max_gap_sec = float(CFG.require("m3f_fusion", "max_resid_gap_sec"))
+    bone_len_tol = float(CFG.require("m3f_fusion", "bone_len_tolerance"))
+    fps = float(CFG.require("m0_preprocess", "target_fps"))
+    pad_frames = int(CFG.require("m3_gemx", "pad_frames"))
+    overlap_frames = 2 * pad_frames
+    min_seg_frames = int(CFG.require("m1_track", "min_segment_frames"))
+
+    ra_cfg = CFG.require("m3f_fusion", "rigid_align")
+    ra_min_pts = int(ra_cfg["min_points"])
+    ra_scale_min = float(ra_cfg["scale_min"])
+    ra_scale_max = float(ra_cfg["scale_max"])
+    ra_max_rot_rad = float(np.deg2rad(float(ra_cfg["max_rotate_deg"])))
+
+    rel_cfg = CFG.require("m3f_fusion", "reliability")
+    time_cont_ratio = float(rel_cfg["time_continuity_ratio"])
+    two_model_agree = float(rel_cfg["two_model_agree_ratio"])
+    gem_obs_conf_min = float(rel_cfg["gem_obs_conf_min"])
+
+    jg_cfg = CFG.require("m3f_fusion", "jitter_gate")
+    jg_on = bool(jg_cfg["enabled"])
+    jg_ratio = float(jg_cfg["max_jitter_ratio"])
+
+    ls_cfg = CFG.require("m3f_fusion", "light_smooth")
+    ls_on = bool(ls_cfg["enabled"])
+    ls_win = int(ls_cfg["window_frames"])
+
+    qg_cfg = CFG.require("m3f_fusion", "quality_gate")
+    qg_on = bool(qg_cfg["enabled"])
+    qg_max_ratio = float(qg_cfg["max_bone_ratio"])
+    qg_reason = str(qg_cfg["reason"])
+    qg_warn = float(qg_cfg["warn_ratio_of_skeleton"])
+
+    fs_cfg = CFG.require("m3f_fusion", "final_smooth")
+    fs_on = bool(fs_cfg["enabled"])
+    fs_sec = float(fs_cfg["window_sec"])
 
     out = Path(a.out)
     (out / "skeleton").mkdir(parents=True, exist_ok=True)
@@ -289,10 +320,9 @@ def main():
                   f"({b['len']}帧) 相机={b['camera']}")
 
         # ------------------------------------------------------------------
-        # 第 1 步：**窗口重叠过渡**（击败边界撕裂的核心）
+        # 第 1 步：**窗口重叠过渡**（实际重叠区为 2*pad_frames）
         # 相邻块重叠区，投影按线性权重融合
         # ------------------------------------------------------------------
-        overlap_frames = int(overlap_sec * fps)
         j3d_proj = np.full((n, 77, 2), np.nan, dtype=np.float32)
 
         # 按 offset 排序
@@ -358,14 +388,8 @@ def main():
         med_h = float(np.nanmedian(body_h)) if np.isfinite(body_h).any() else 0
 
         # ------------------------------------------------------------------
-        # 第 2 步：判断 2D 可靠性
-        #
-        # 门限全部来自 configs（实践要求：时间连续 8%，不是我之前用的 25%）
+        # 第 2 步：判断 2D 可靠性（门限来自 configs/pipeline.json）
         # ------------------------------------------------------------------
-        _r = cfg.get("reliability", {})
-        time_cont_ratio = _r.get("time_continuity_ratio", 0.08)
-        two_model_agree = _r.get("two_model_agree_ratio", 0.05)
-        gem_obs_conf_min = _r.get("gem_obs_conf_min", 0.3)
 
         # GEM-X 内部的 ViTPose 观测（用于「两个独立模型互相印证」）
         # gem/*.npz 里的 kp2d_obs: (T,77,3) = x, y, conf
@@ -480,12 +504,13 @@ def main():
                         dst.append(kpts2d[k, hi])
                         wts.append(scores2d[k, hi])
                         break
-            if len(src) < 3:
+            if len(src) < ra_min_pts:
                 continue
 
             s, R, t = rigid_fit_2d(np.array(src), np.array(dst), np.array(wts))
-            # 合理性检查：缩放不能太离谱
-            if 0.6 < s < 1.6 and abs(np.arctan2(R[1, 0], R[0, 0])) < np.deg2rad(35):
+            # 合理性检查：缩放和旋转均从 rigid_align 配置读取
+            rot_rad = abs(np.arctan2(R[1, 0], R[0, 0]))
+            if ra_scale_min < s < ra_scale_max and rot_rad < ra_max_rot_rad:
                 glob_s[k] = s
                 glob_th[k] = np.arctan2(R[1, 0], R[0, 0])
                 glob_t[k] = t
@@ -513,7 +538,6 @@ def main():
         # 第 5 步：残差连续化（段首尾从段内往外过渡）
         # ------------------------------------------------------------------
         win = max(3, int(smooth_win_sec * fps))
-        long_lpf_sec = cfg.get("long_lpf_sec", 0.8)
         win_long = max(win, int(long_lpf_sec * fps))
         max_gap = int(max_gap_sec * fps)
 
@@ -632,9 +656,7 @@ def main():
             for nm in chain:
                 name2chain[nm] = ci
 
-        # 骨长合理性上限（相对框高）——超过说明该骨本身错误
-        BONE_MAX_RATIO = 0.60
-
+        # 骨长合理性上限与 quality_gate.max_bone_ratio 共用单一来源（A12）
         n_rollback = 0
         bad_frames = set()
 
@@ -658,7 +680,7 @@ def main():
                 Lp = np.linalg.norm(pp_a - pp_b)
 
                 # (b) 投影本身骨长异常 → 该帧标质量问题
-                if Lp / bh > BONE_MAX_RATIO:
+                if Lp / bh > qg_max_ratio:
                     proj_bad = True
 
                 # (a) 校正后 vs 投影
@@ -707,10 +729,6 @@ def main():
         #
         # 这是通用规则，参数在 pipeline.json，无视频编号分支。
         # ------------------------------------------------------------------
-        jg = cfg.get("jitter_gate", {})
-        jg_on = jg.get("enabled", False)   # 默认关闭：整关节退回会把校正也关掉
-        jg_ratio = jg.get("max_jitter_ratio", 1.0)   # 允许的最大倍数
-
         # 验收口径的 12 个共同关节
         SK12_SOMA = ["LeftArm", "RightArm", "LeftForeArm", "RightForeArm",
                      "LeftHand", "RightHand", "LeftLeg", "RightLeg",
@@ -777,9 +795,8 @@ def main():
         # 3 帧加权平均核用 [0.25, 0.5, 0.25]（高斯近似），
         # 是标准的三点平滑。
         # ------------------------------------------------------------------
-        ls_cfg = cfg.get("light_smooth", {})
-        if ls_cfg.get("enabled", True):
-            lw = int(ls_cfg.get("window_frames", 3))
+        if ls_on:
+            lw = ls_win
             if lw >= 3 and lw % 2 == 1:
                 # 三点核权重（中心 0.5，两侧各 0.25）
                 kern = np.array([0.25, 0.5, 0.25])
@@ -835,10 +852,6 @@ def main():
         #   就降为 track_only 并记录 bad_projection。
         #   适用于全部视频全部帧，参数在 pipeline.json，无视频编号分支。
         # ------------------------------------------------------------------
-        qg = cfg.get("quality_gate", {})
-        qg_on = qg.get("enabled", True)
-        qg_max_ratio = qg.get("max_bone_ratio", 0.60)
-        qg_warn = qg.get("warn_ratio_of_skeleton", 0.01)
         downgraded = []
 
         # 质量门放在抖动门控**之后**：抖动门控会把关节退回原始投影，
@@ -869,7 +882,7 @@ def main():
                 tracking[k]["status"] = "track_only"
                 if k < len(tracking):
                     tracking[k]["downgraded_from"] = "skeleton"
-                    tracking[k]["downgrade_reason"] = qg.get("reason", "bad_projection")
+                    tracking[k]["downgrade_reason"] = qg_reason
 
             n_skel_before = sum(1 for k in range(n)
                                 if tracking[k]["status"] == "skeleton") + len(downgraded)
@@ -895,9 +908,7 @@ def main():
         #
         # 所以在最终的 fused 骨架上直接平滑一次。
         # ------------------------------------------------------------------
-        fs_cfg = cfg.get("final_smooth", {})
-        if fs_cfg.get("enabled", True):
-            fs_sec = fs_cfg.get("window_sec", 0.2)
+        if fs_on:
             fw = max(3, int(fs_sec * fps))
             R_final = final - j3d_proj          # 最终残差（含对齐 + 逐关节）
             n_smoothed = 0
@@ -982,7 +993,7 @@ def main():
                            for b in blocks],
             "camera_trusted": all(b["trusted"] for b in blocks),
             "upstream": upstream,
-            "window_overlap_sec": overlap_sec,
+            "window_overlap_frames": overlap_frames,
             "frames_data": frames_out,
             "stats": {
                 "skeleton_frames": sum(1 for f in frames_out
@@ -1022,7 +1033,7 @@ def main():
                         s0 = k
                         while k < n and tracking[k]["status"] == "skeleton":
                             k += 1
-                        if k - s0 >= 15:
+                        if k - s0 >= min_seg_frames:
                             new_segs.append({"start": s0, "end": k-1,
                                              "frames": k-s0,
                                              "t_start": round(s0/fps, 3),

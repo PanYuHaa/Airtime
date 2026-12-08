@@ -23,33 +23,34 @@ import numpy as np
 
 from .. import cfg as CFG
 from .. import det_deterministic as DET
+from .. import segments as SEG
 from ..cfg import CONFIGS_DIR, SAM2_DIR, YOLOX_ONNX
 from ..m1_lock import box_quality, lock_target
 
-# 全部参数从 configs/pipeline.json 读，代码里不硬编码（工程原则）
-_P = CFG.load_pipeline_config()
-_T = _P["m1_track"]
-MIN_HEIGHT_PX = _T["min_person_height_px"]
-REF_WIDTH = _T["height_ref_width"]
-MAX_GAP_SEC = _T["max_gap_sec"]
-FPS = _P["m0_preprocess"]["target_fps"]
-MIN_SEG_FRAMES = _T["min_segment_frames"]
-ASSOC_COST_MAX = _T["assoc"]["cost_max"]
-ASSOC_MAX_MISS = _T["assoc"]["max_miss_frames"]
-SAM2_CFG = _T["sam2"]
-_LOCK = _T.get("lock", {})
+# 全部参数从 configs/pipeline.json 严格读取，代码里不硬编码
+_T = CFG.require("m1_track")
+MIN_HEIGHT_PX = float(CFG.require("m1_track", "min_person_height_px"))
+REF_WIDTH = int(CFG.require("m1_track", "height_ref_width"))
+HEIGHT_HYSTERESIS = float(CFG.require("m1_track", "height_hysteresis"))
+MAX_GAP_SEC = float(CFG.require("m1_track", "max_gap_sec"))
+FPS = float(CFG.require("m0_preprocess", "target_fps"))
+MIN_SEG_FRAMES = int(CFG.require("m1_track", "min_segment_frames"))
+DET_CFG = CFG.require("m1_track", "detector")
+SAM2_CFG = CFG.require("m1_track", "sam2")
+_LOCK = CFG.require("m1_track", "lock")
 
 
-def detect_all(video, score_thr=0.15):
+def detect_all(video, score_thr=None, input_size=None):
     from rtmlib import YOLOX
+    if score_thr is None:
+        score_thr = float(DET_CFG["score_thr"])
+    if input_size is None:
+        input_size = tuple(int(x) for x in DET_CFG["input_size"])
     # 确定性：必须在建 YOLOX 之前打补丁，否则会话已经按默认（非确定）配置建好。
-    # 实测同一段两个独立进程跑，boxes 最大差 0.0126 px、kpts 0.537 px；
-    # 打补丁后跨进程 bit-identical（见 跨进程验证）。
-    # DET 已在模块顶部导入
     DET.patch_rtmlib(verbose=False)
     det = YOLOX(
         str(YOLOX_ONNX),
-        model_input_size=(640, 640), score_thr=score_thr,
+        model_input_size=input_size, score_thr=score_thr,
         backend="onnxruntime", device="cuda")
     cap = cv2.VideoCapture(str(video))
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -66,30 +67,21 @@ def detect_all(video, score_thr=0.15):
 
 
 def _find_sam2_ckpt() -> Path | None:
-    if CFG.SAM2_CKPT.is_file():
-        return CFG.SAM2_CKPT
-    for name in (
-        "sam2.1_hiera_large.pt",
-        "sam2_hiera_large.pt",
-        "sam2.1_hiera_small.pt",
-        "sam2_hiera_small.pt",
-        "sam2.1_hiera_tiny.pt",
-    ):
-        cand = CFG.MODELS_DIR / name
-        if cand.is_file():
-            return cand
-    return None
+    """只使用显式配置的 SAM2 权重，不静默回退到旧版或更小的模型（A20）。"""
+    return CFG.SAM2_CKPT if CFG.SAM2_CKPT.is_file() else None
 
 
 def sam2_fill(video, seed_k, seed_box, W, H):
-    """SAM2 从种子传播，返回 {frame_idx: box}
+    """SAM2 从种子传播，返回 {frame_idx: box}。
 
-    只用单个种子（框最大的那一帧）向前后传播。
     通过独立子进程调用含 torch 的解释器（AIRTIME_SAM2_PYTHON / AIRTIME_GEMX_PYTHON，
-    未设置时回退当前解释器），避免主流程轻量环境强绑 torch，也不再硬编码个人目录。
+    未设置时回退当前解释器），避免主流程轻量环境强绑 torch。
     """
     import subprocess
     import tempfile
+
+    if not bool(SAM2_CFG["enabled"]):
+        return {}
 
     ckpt = _find_sam2_ckpt()
     if ckpt is None or not SAM2_DIR.is_dir():
@@ -112,6 +104,8 @@ def sam2_fill(video, seed_k, seed_box, W, H):
             "--sam2-dir", str(SAM2_DIR),
             "--ckpt", str(ckpt),
             "--cfg", cfg_rel,
+            "--short-side", str(int(SAM2_CFG["short_side"])),
+            "--jpeg-quality", str(int(SAM2_CFG["jpeg_quality"])),
             "--out", str(out_json),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -125,20 +119,12 @@ def sam2_fill(video, seed_k, seed_box, W, H):
 
 
 def build_status(boxes, sources, thr_h):
-    """
-    判定每帧状态。thr_h 是**进门门限**；出门用带迟滞的更低门限。
+    """判定每帧状态：进门门限为 ``thr_h``，出门门限为 ``thr_h * (1 - height_hysteresis)``。
 
-    为什么要迟滞（Mac 第二节第 2 步）：实测两次运行里 video5 切段从
-    [0-150] 翻成 [0-151]，就是因为第 151 帧的框高正好压在 thr_h 这条线上，
-    bbox 差 0.1 px 就让它从 skeleton 变 track_only。这种边界帧必须用
-    「进门难、出门易」的双门限，否则任何数值抖动都会让判断结果翻转。
-
-    进门：source 是 detect/sam2 且 框高 >= thr_h
-    出门：已经处于 skeleton 时，只要 框高 >= thr_h * (1 - HYS) 就继续保持
-    sam2_lost 帧一律 track_only（跟丢的段不能画骨架，2026-11-24）
+    默认 ``height_hysteresis == 0.0``（进出门同一门限），可在 ``configs/pipeline.json`` 中调整。
+    ``sam2_lost`` 帧一律判为 ``track_only``。
     """
-    HYS = _T.get("height_hysteresis", 0.10)   # 出门门限放宽 10%
-    exit_h = thr_h * (1.0 - HYS)
+    exit_h = thr_h * (1.0 - HEIGHT_HYSTERESIS)
     status = []
     prev_in = False
     for k, b in enumerate(boxes):
@@ -148,7 +134,6 @@ def build_status(boxes, sources, thr_h):
             continue
         h = b[3] - b[1]
         good_src = sources[k] in ("detect", "sam2")
-        # 当前帧进来用硬门限；若上一帧已经在骨架里，用放宽的出门门限
         lim = exit_h if prev_in else thr_h
         is_skel = good_src and h >= lim
         status.append("skeleton" if is_skel else "track_only")
@@ -156,46 +141,15 @@ def build_status(boxes, sources, thr_h):
     return status
 
 
-def split_segments(status, max_gap_frames, min_frames):
-    """段 = 连续 skeleton。空档 > max_gap 断开。这个函数是唯一入口，全部视频共用。"""
-    n = len(status)
-    runs = []
-    k = 0
-    while k < n:
-        if status[k] == "skeleton":
-            s = k
-            while k < n and status[k] == "skeleton":
-                k += 1
-            runs.append((s, k - 1))
-        else:
-            k += 1
-    # 丢掉过短的段，同时把这些帧的状态降级（否则 skeleton 帧会在段外且无 3D 数据）
-    kept = []
-    for s, e in runs:
-        if e - s + 1 >= min_frames:
-            kept.append((s, e))
-        else:
-            for i in range(s, e + 1):
-                status[i] = "track_only"
+def split_segments(status, min_frames):
+    """按连续 skeleton 切段，碎段降为 track_only（委托给 ``airtime.segments``）。"""
+    kept, _ = SEG.split_segments(status, min_frames)
     return kept
 
 
 def merge_windows(segs, max_gap_frames):
-    """间隔 <= max_gap 的相邻段共用一次 GEM-X 调用（保时序连续）"""
-    if not segs:
-        return []
-    groups = []
-    cs, ce = segs[0]
-    members = [segs[0]]
-    for s, e in segs[1:]:
-        if s - ce - 1 <= max_gap_frames:
-            ce = e
-            members.append((s, e))
-        else:
-            groups.append((cs, ce, members))
-            cs, ce, members = s, e, [(s, e)]
-    groups.append((cs, ce, members))
-    return groups
+    """合并相邻骨架段为 GEM-X 推理窗口（委托给 ``airtime.segments``）。"""
+    return SEG.merge_windows(segs, max_gap_frames)
 
 
 def process(vid, video, meta, config):
@@ -218,7 +172,7 @@ def process(vid, video, meta, config):
     # 目标锁定（通用规则 + target_hint）
     print("  [2/4] 目标锁定（通用规则）...", flush=True)
     hint = config.get("target_hint")
-    boxes, lock_info = lock_target(all_dets, W, H, FPS, thr_h,
+    boxes, lock_info = lock_target(all_dets, W, H, thr_h=thr_h,
                                    target_hint=hint, verbose=True)
     if lock_info["method"] == "none":
         print("    x 无候选轨迹", flush=True)
@@ -233,7 +187,9 @@ def process(vid, video, meta, config):
     # SAM2 补缺。种子 = 锁定轨迹里**合格**且框最大的帧。
     sources = ["detect" if boxes[k] is not None else "none" for k in range(n)]
     missing = [k for k in range(n) if boxes[k] is None]
-    if missing:
+    if missing and not bool(SAM2_CFG["enabled"]):
+        print("  [3/4] SAM2 已在配置中关闭（m1_track.sam2.enabled=false），跳过补缺", flush=True)
+    elif missing:
         areas = [(boxes[k][3]-boxes[k][1]) if boxes[k] else 0
                  for k in range(n)]
         # 起点必须合格：只能是检测器给出的完整人体框。
@@ -307,9 +263,9 @@ def process(vid, video, meta, config):
     # 实测（tests/drift_analysis.py）：
     #   跟丢时漂移 597% 起始框高、尺寸变化 7.5 倍  ← 真跟丢
     #   某条素材 漂移 14%、某条素材 44%、某条素材 21%       ← 正常补缺
-    sup_sec = _LOCK.get("sam2_supervise_sec", 1.0)
+    sup_sec = float(_LOCK["sam2_supervise_sec"])
     sup_frames = max(1, int(sup_sec * FPS))
-    drift_ratio = _LOCK.get("sam2_drift_ratio", 3.0)
+    drift_ratio = float(_LOCK["sam2_drift_ratio"])
 
     lost_runs = []
     k = 0
@@ -365,8 +321,7 @@ def process(vid, video, meta, config):
                     sources[k] = "interp"
 
     status = build_status(boxes, sources, thr_h)
-    max_gap = int(MAX_GAP_SEC * FPS)
-    segs = split_segments(status, max_gap, MIN_SEG_FRAMES)
+    segs = split_segments(status, MIN_SEG_FRAMES)
 
     from collections import Counter
     print("\n  结果:", flush=True)
@@ -442,7 +397,7 @@ def finish(vid, meta, boxes, sources, status, segs, lock_info, is_tripod, t0,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", default="")
-    ap.add_argument("--out", default=str(Path.home() / "output_out"))
+    ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     if not a.pkg:

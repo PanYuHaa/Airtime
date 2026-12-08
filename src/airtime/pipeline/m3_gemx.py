@@ -20,17 +20,28 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .. import cfg as CFG
+
 # 必须在 torch 初始化 CUDA 之前设置，否则 use_deterministic_algorithms
 # 会报 "CUBLAS_WORKSPACE_CONFIG" 相关的错误。放模块顶层、torch 导入之前。
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
-PY_SPGEM = (os.environ.get("AIRTIME_GEMX_PYTHON")
-            or str(Path.home() / "miniconda3/envs/sp-gem/bin/python"))
 M3_EXPORT = str(Path(__file__).resolve().parent / "m3_export.py")
-PAD = 10   # 段两端扩帧（给时序模型上下文）
+PAD = int(CFG.require("m3_gemx", "pad_frames"))
 
 
-def crop_segment(video, start, end, out_path, fps=30):
+def _gemx_python() -> str:
+    py = CFG.GEMX_PYTHON
+    if not py:
+        raise RuntimeError(
+            "未设置环境变量 AIRTIME_GEMX_PYTHON（指向含 torch + GEM-X 的 Python 解释器）。"
+        )
+    return py
+
+
+def crop_segment(video, start, end, out_path, fps=None):
+    if fps is None:
+        fps = int(CFG.require("m0_preprocess", "target_fps"))
     cap = cv2.VideoCapture(str(video))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     s = max(0, start - PAD)
@@ -72,11 +83,12 @@ def run_gemx_segment(clip, bbx, pt_out, gem, camera_mode="background"):
     import tempfile as _tmp
 
     runner = Path(__file__).resolve().parent / "m3_run_gemx.py"
+    py = _gemx_python()
     with _tmp.TemporaryDirectory() as td:
         bbx_p = Path(td) / "bbx.npy"
         np.save(bbx_p, np.asarray(bbx, dtype=np.float32))
         r = subprocess.run(
-            [PY_SPGEM, str(runner),
+            [py, str(runner),
              "--clip", str(clip),
              "--bbx", str(bbx_p),
              "--out", str(pt_out),
@@ -91,23 +103,25 @@ def run_gemx_segment(clip, bbx, pt_out, gem, camera_mode="background"):
     return pt_out
 
 def main():
-    from .. import cfg as CFG
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", default="")
-    ap.add_argument("--out", default=str(CFG.OUTPUT_DIR / "default"))
+    ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--gem", default=str(CFG.GEMX_DIR))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     if not a.pkg:
         a.pkg = a.out
 
-    # 参数从 configs/pipeline.json 读（工程原则）
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent))
-    _g = CFG.load_pipeline_config()["m3_gemx"]
+    # 参数从 configs/pipeline.json 严格读取
+    fps = float(CFG.require("m0_preprocess", "target_fps"))
     global PAD
-    PAD = _g["pad_frames"]
-    max_seg_sec = _g["max_segment_sec"]
+    PAD = int(CFG.require("m3_gemx", "pad_frames"))
+    max_seg_sec = float(CFG.require("m3_gemx", "max_segment_sec"))
+    cam_policy = CFG.require("m3_gemx", "camera_policy")
+    cam_tripod = str(cam_policy["tripod"])
+    cam_handheld = str(cam_policy["handheld"])
+    on_failure = str(cam_policy["on_failure"])
+    py_gemx = _gemx_python()
 
     pkg = Path(a.pkg)
     out = Path(a.out)
@@ -142,7 +156,7 @@ def main():
         #   三脚架 → static
         #   移动机位 → background，失败则本段标「不可信」，不当作正常结果
         is_tripod = bool(index[vid].get("static_cam"))
-        camera = "static" if is_tripod else "background"
+        camera = cam_tripod if is_tripod else cam_handheld
 
         gem_dir = out / "gem" / vid
         gem_dir.mkdir(parents=True, exist_ok=True)
@@ -164,14 +178,14 @@ def main():
                 print(f"  窗口{wi}: {ws}-{we} 已存在")
                 continue
 
-            dur = (we - ws + 1) / 30.0
+            dur = (we - ws + 1) / fps
             print(f"  窗口{wi}: {ws}-{we} ({we-ws+1}帧, {dur:.2f}s), "
                   f"含 {len(members)} 段", flush=True)
 
             # 段太长 → 再切（通用规则：限制段长，避免相机估计丢失）
             # 注意：最终送进 GEM-X 的长度 = (窗口长 + 2*PAD)，所以切块要扣掉 PAD
             sub_windows = []
-            max_core = max(30, int(max_seg_sec * 30) - 2 * PAD)
+            max_core = max(int(fps), int(max_seg_sec * fps) - 2 * PAD)
             if (we - ws + 1) > max_core:
                 s = ws
                 while s <= we:
@@ -191,7 +205,7 @@ def main():
                 pt = work / f"{tag}.pt"
 
                 if not clip.exists():
-                    info = crop_segment(video, ss, se, clip)
+                    info = crop_segment(video, ss, se, clip, fps=int(fps))
                     if info is None:
                         print("    x 裁片失败", flush=True)
                         continue
@@ -227,20 +241,19 @@ def main():
                         err = f"{type(ex).__name__}: {str(ex)[:130]}"
                         print(f"    {tag}: background 失败: {err}", flush=True)
 
-                        if camera == "background":
-                            # 统一策略：失败 → 标不可信，用 static 兜底出数据，
-                            # 但记录原因，下游世界坐标数据必须带低可信标记
+                        if camera == cam_handheld and on_failure == "fallback_static_untrusted":
+                            # D3-a：按配置策略用 static 兜底出数据并标不可信
                             cam_trusted = False
                             cam_note = err
-                            print(f"    {tag}: → 用 static 兜底（相机状态标不可信）",
+                            print(f"    {tag}: → 用 {cam_tripod} 兜底（相机状态标不可信）",
                                   flush=True)
                             try:
-                                run_gemx_segment(clip, bbx_slice, pt, gem, "static")
-                                cam_used = "static"
+                                run_gemx_segment(clip, bbx_slice, pt, gem, cam_tripod)
+                                cam_used = cam_tripod
                                 print(f"    {tag}: ✓ {time.time()-t0:.0f}s "
-                                      f"(static 兜底, 不可信)", flush=True)
+                                      f"({cam_tripod} 兜底, 不可信)", flush=True)
                             except Exception as ex2:
-                                print(f"    {tag}: x static 也失败: "
+                                print(f"    {tag}: x {cam_tripod} 也失败: "
                                       f"{str(ex2)[:120]}", flush=True)
                                 continue
                         else:
@@ -251,7 +264,7 @@ def main():
                 # 导出
                 tmp_npz = work / f"{tag}.npz"
                 r = subprocess.run(
-                    [PY_SPGEM, M3_EXPORT,
+                    [py_gemx, M3_EXPORT,
                      "--pt", str(pt), "--out", str(tmp_npz),
                      "--soma", str(gem / "assets/soma")],
                     capture_output=True, text=True)

@@ -26,6 +26,8 @@ def main() -> int:
     ap.add_argument("--sam2-dir", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--cfg", required=True)
+    ap.add_argument("--short-side", type=int, default=720)
+    ap.add_argument("--jpeg-quality", type=int, default=95)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", required=True, help="输出 JSON 路径")
     a = ap.parse_args()
@@ -36,7 +38,7 @@ def main() -> int:
 
     seed_box = [float(x) for x in json.loads(a.seed_box)]
     W, H = int(a.width), int(a.height)
-    scale = min(1.0, 720.0 / min(W, H))
+    scale = min(1.0, float(a.short_side) / min(W, H))
     tw, th = int(W * scale) // 2 * 2, int(H * scale) // 2 * 2
 
     tmpdir = Path(tempfile.mkdtemp(prefix="sam2t_"))
@@ -51,7 +53,7 @@ def main() -> int:
             cv2.imwrite(
                 str(tmpdir / f"{n:05d}.jpg"),
                 cv2.resize(im, (tw, th), interpolation=cv2.INTER_AREA),
-                [cv2.IMWRITE_JPEG_QUALITY, 95],
+                [cv2.IMWRITE_JPEG_QUALITY, int(a.jpeg_quality)],
             )
             n += 1
         cap.release()
