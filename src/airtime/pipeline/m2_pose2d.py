@@ -20,6 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .. import cfg as CFG
 from .. import det_deterministic as DET
 from ..cfg import RTMPOSE_ONNX
 
@@ -44,9 +45,7 @@ NAMES26 = ["nose", "left_eye", "right_eye", "left_ear", "right_ear",
            "left_big_toe", "right_big_toe", "left_small_toe", "right_small_toe",
            "left_heel", "right_heel"]
 
-# 倒立重识别参数（A 版本 v2）
-CONF_MIN = 0.55
-TILT_DEG = 50.0
+# 倒立/大幅倾斜重识别参数从 configs/pipeline.json 的 m2_pose2d.rot_retry 读取
 
 
 def torso_tilt_deg(kpts):
@@ -104,7 +103,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", default="")
     ap.add_argument("--track", default="")
-    ap.add_argument("--out", default=str(Path.home() / "output_out"))
+    ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -112,6 +111,13 @@ def main():
         a.pkg = a.out
     if not a.track:
         a.track = a.out
+
+    rot_cfg = CFG.require("m2_pose2d", "rot_retry")
+    rot_enabled = bool(rot_cfg["enabled"])
+    rot_conf_min = float(rot_cfg["conf_min"])
+    rot_tilt_deg = float(rot_cfg["tilt_deg"])
+    rot_angles = [float(x) for x in rot_cfg["angles"]]
+    rot_min_gain = float(rot_cfg["min_gain"])
 
     from rtmlib import RTMPose
 
@@ -183,12 +189,13 @@ def main():
             # 倒立/大幅倾斜时旋转重识别
             tilt = torso_tilt_deg(kp)
             need_retry = False
-            if tilt is not None and tilt > TILT_DEG:
-                need_retry = True
-            elif np.nanmean(sc[:17]) < CONF_MIN:
-                need_retry = True
-            elif prev_tilt is not None and prev_tilt > TILT_DEG:
-                need_retry = True
+            if rot_enabled:
+                if tilt is not None and tilt > rot_tilt_deg:
+                    need_retry = True
+                elif np.nanmean(sc[:17]) < rot_conf_min:
+                    need_retry = True
+                elif prev_tilt is not None and prev_tilt > rot_tilt_deg:
+                    need_retry = True
 
             if need_retry:
                 best_kp, best_sc, best_conf = kp, sc, np.nanmean(sc[:17])
@@ -198,7 +205,7 @@ def main():
                 if tilt is not None:
                     # 把躯干转正的角度
                     angles.append(-(90 - tilt) if tilt < 180 else 0)
-                angles.extend([90, 180, 270])
+                angles.extend(rot_angles)
 
                 for ang in angles:
                     if abs(ang) < 5:
@@ -208,7 +215,7 @@ def main():
                         kp2, sc2 = pose(rot_im, bboxes=[rot_box])
                         kp2, sc2 = kp2[0], sc2[0]
                         conf2 = np.nanmean(sc2[:17])
-                        if conf2 > best_conf + 0.03:
+                        if conf2 > best_conf + rot_min_gain:
                             M_inv = cv2.invertAffineTransform(M)
                             kp2 = inverse_points(kp2, M_inv)
                             best_kp, best_sc, best_conf = kp2, sc2, conf2

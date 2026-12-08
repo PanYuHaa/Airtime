@@ -15,6 +15,8 @@ from pathlib import Path
 
 import cv2
 
+from .. import cfg as CFG
+
 # SOMA 骨骼连线（26 关节，**大写名，和 skeleton.json 的 joint_names 一致**）
 # 2026-11-20 修复：原版用小写名（hips/spine1/l_arm…），
 # 但 skeleton.json 输出的是 SOMA 大写名（Hips/Spine1/LeftArm…），
@@ -45,16 +47,14 @@ for a, b, _ in BONES:
     DRAW_JOINTS.add(a)
     DRAW_JOINTS.add(b)
 
-# style.json（BGR）
-C_LEFT = (255, 255, 255)       # #FFFFFF
-C_RIGHT = (188, 176, 167)      # #A7B0BC
-C_CENTER = (255, 255, 255)
-C_HALO = (0, 0, 0)
-C_TRACK = (10, 214, 255)       # #FFD60A
-GEM_ALPHA = 0.60
-
 # 画线用的抗锯齿缩放基准（style.json 的 720p 基准）
 STYLE_REF_H = 720.0
+
+
+def hex_to_bgr(hex_color: str) -> tuple[int, int, int]:
+    """将 #RRGGBB 转换为 OpenCV BGR 元组。"""
+    s = hex_color.lstrip("#")
+    return (int(s[4:6], 16), int(s[2:4], 16), int(s[0:2], 16))
 
 
 def blend_color(base, alpha, bg):
@@ -64,11 +64,24 @@ def blend_color(base, alpha, bg):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", default="")
-    ap.add_argument("--out", default=str(Path.home() / "output_out"))
+    ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     if not a.pkg:
         a.pkg = a.out
+
+    m8_cfg = CFG.require("m8_render")
+    style_skel = CFG.require("skeleton", config_name="style.json")
+    c_left = hex_to_bgr(style_skel["left"])
+    c_right = hex_to_bgr(style_skel["right"])
+    c_center = hex_to_bgr(style_skel["center"])
+    c_halo = hex_to_bgr(style_skel["halo"])
+    c_track = hex_to_bgr(style_skel["track_dot"])
+    gem_alpha = float(m8_cfg["gem_alpha"])
+    line_px_720 = float(m8_cfg["line_px_per_720"])
+    halo_extra_px = float(m8_cfg["halo_extra_px"])
+    joint_r_720 = float(m8_cfg["joint_radius_per_720"])
+    crf = int(m8_cfg["crf"])
 
     pkg = Path(a.pkg)
     out = Path(a.out)
@@ -102,9 +115,9 @@ def main():
         H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
 
-        lw = max(2, int(round(2.4 * H / 720)))
-        lw_halo = lw + max(2, int(round(2.0 * H / 720)))
-        jr = max(2, int(round(3.0 * H / 720)))
+        lw = max(2, int(round(line_px_720 * H / STYLE_REF_H)))
+        lw_halo = lw + max(2, int(round(halo_extra_px * H / STYLE_REF_H)))
+        jr = max(2, int(round(joint_r_720 * H / STYLE_REF_H)))
 
         dst = out / "render" / vid
         dst.mkdir(parents=True, exist_ok=True)
@@ -133,7 +146,7 @@ def main():
                     if pa is None or pb is None:
                         continue
                     cv2.line(img, (int(pa[0]), int(pa[1])),
-                             (int(pb[0]), int(pb[1])), C_HALO, lw_halo,
+                             (int(pb[0]), int(pb[1])), c_halo, lw_halo,
                              cv2.LINE_AA)
 
                 # ---- 再画彩色 ----
@@ -146,7 +159,7 @@ def main():
                         continue
                     both_gem = (sources.get(ja) == "gem"
                                 and sources.get(jb) == "gem")
-                    base = C_RIGHT if side == "right" else C_LEFT
+                    base = c_right if side == "right" else (c_center if side == "center" else c_left)
                     x1, y1 = int(pa[0]), int(pa[1])
                     x2, y2 = int(pb[0]), int(pb[1])
                     if both_gem:
@@ -163,8 +176,8 @@ def main():
                         cv2.line(tmp_roi, (x1 - rx0, y1 - ry0),
                                  (x2 - rx0, y2 - ry0), base, lw,
                                  cv2.LINE_AA)
-                        cv2.addWeighted(tmp_roi, GEM_ALPHA, roi,
-                                        1 - GEM_ALPHA, 0, roi)
+                        cv2.addWeighted(tmp_roi, gem_alpha, roi,
+                                        1 - gem_alpha, 0, roi)
                     else:
                         cv2.line(img, (x1, y1), (x2, y2), base, lw,
                                  cv2.LINE_AA)
@@ -176,10 +189,10 @@ def main():
                     if p is None:
                         continue
                     src = sources.get(jn, "gem")
-                    col = (C_LEFT if src == "fused"
-                           else blend_color(C_LEFT, GEM_ALPHA, (100, 100, 100)))
+                    col = (c_left if src == "fused"
+                           else blend_color(c_left, gem_alpha, (100, 100, 100)))
                     cv2.circle(img, (int(p[0]), int(p[1])), jr,
-                               C_HALO, -1, cv2.LINE_AA)
+                               c_halo, -1, cv2.LINE_AA)
                     cv2.circle(img, (int(p[0]), int(p[1])),
                                max(1, jr - 1), col, -1, cv2.LINE_AA)
 
@@ -190,7 +203,7 @@ def main():
                 if b:
                     cx = int((b[0] + b[2]) / 2)
                     cy = int((b[1] + b[3]) / 2)
-                    cv2.circle(img, (cx, cy), max(3, jr), C_TRACK, -1,
+                    cv2.circle(img, (cx, cy), max(3, jr), c_track, -1,
                                cv2.LINE_AA)
 
             # HUD
@@ -210,7 +223,7 @@ def main():
         import subprocess
         r = subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp),
-             "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+             "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
              "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
              str(dst / "overlay.mp4")],
             capture_output=True, text=True)

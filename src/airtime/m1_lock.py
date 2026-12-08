@@ -20,12 +20,11 @@ import numpy as np
 
 from . import cfg as CFG
 
-_A = CFG.load_pipeline_config()["m1_track"]["assoc"]
+_A = CFG.require("m1_track", "assoc")
 COST_MAX = _A["cost_max"]
 MAX_MISS = _A["max_miss_frames"]
 
-# 目标锁定的通用参数（2026-11-24 加，锁到拍摄者影子后补的）
-_LOCK = CFG.load_pipeline_config()["m1_track"].get("lock", {})
+_LOCK = CFG.require("m1_track", "lock")
 
 
 def iou(a, b):
@@ -129,9 +128,9 @@ def box_quality(b, W, H, thr_h, edge_px=None):
     返回 (ok, reasons)
     """
     if edge_px is None:
-        edge_px = _LOCK.get("edge_px", 2.0)
-    min_aspect = _LOCK.get("min_aspect", 0.12)   # 宽/高，正常人 >= 0.15
-    max_aspect = _LOCK.get("max_aspect", 3.0)
+        edge_px = float(_LOCK["edge_px"])
+    min_aspect = float(_LOCK["min_aspect"])
+    max_aspect = float(_LOCK["max_aspect"])
 
     x1, y1, x2, y2 = b
     bw, bh = x2 - x1, y2 - y1
@@ -225,7 +224,7 @@ def score_track(track, n_frames, W, H, thr_h):
     jump_ratio = float(np.percentile(jump, 90)) if len(jump) else 1.0
     jump_ratio = min(jump_ratio, 50.0)
     jump_factor = 1.0 / (1.0 + max(0.0, jump_ratio - 1.5)
-                         * _LOCK.get("penalty_jump", 0.30))
+                         * float(_LOCK["penalty_jump"]))
 
     # ---- 次特征 ----
     n_usable = int(np.sum(hs >= thr_h))
@@ -234,7 +233,7 @@ def score_track(track, n_frames, W, H, thr_h):
 
     # ---- v3 惩罚项：识别「拍摄者 / 影子 / 露一半的身体」这类劣质轨迹 ----
     # 逐帧判框是否贴边或不合格（和 box_quality 同一套判据）
-    edge_px = _LOCK.get("edge_px", 2.0)
+    edge_px = float(_LOCK["edge_px"])
     n_edge = 0
     n_short = 0
     for b in boxes:
@@ -247,18 +246,11 @@ def score_track(track, n_frames, W, H, thr_h):
     short_ratio = n_short / max(len(boxes), 1)
 
     # 轨迹长度门槛：证据太少（帧数不到要求）的轨迹不能当主目标。
-    # 某条素材里拍摄者影子的轨迹只有 5 帧检测，真运动员轨迹 211 帧。
-    # 门槛设成 211 的一半左右 —— 用「全片可用帧」的固定比例更通用，
-    # 但固定帧数对短片不公平，所以两者取小。
-    min_len = min(_LOCK.get("min_track_frames", 20),
-                  max(5, int(n_frames * _LOCK.get("min_track_ratio", 0.10))))
+    min_len = min(int(_LOCK["min_track_frames"]),
+                  max(5, int(n_frames * float(_LOCK["min_track_ratio"]))))
     len_factor = min(len(frames) / max(min_len, 1), 1.0)
 
-    # 时长占比单独作为一项特征（权重 w_dur）：连续跟踪时间长 = 更可能是主体。
-    # 2026-11-24 实测：短片段（29 帧）靠 motion/region 就能冲到第一，
-    # 把这一项权重从 0.10 提到 0.20 后，211 帧的真运动员轨迹才排到第一，
-    # 且其余 20 条锁定的轨迹索引完全不变（见 网格搜索验证 的网格搜索）。
-    w_dur = _LOCK.get("weight_duration", 0.20)
+    w_dur = float(_LOCK["weight_duration"])
 
     # 其余四项按 (1 - w_dur) 等比缩放，保证总分仍在 0~1
     rest = 1.0 - w_dur
@@ -268,8 +260,8 @@ def score_track(track, n_frames, W, H, thr_h):
              + 0.15 * rest * min(usable_ratio * 1.6, 1.0)
              + w_dur * dur_score)
     # 惩罚：贴边、框不合格、证据不足、跳变
-    w_edge = _LOCK.get("penalty_edge", 0.35)
-    w_short = _LOCK.get("penalty_short", 0.30)
+    w_edge = float(_LOCK["penalty_edge"])
+    w_short = float(_LOCK["penalty_short"])
     score = score * len_factor * jump_factor \
         * (1.0 - w_edge * edge_ratio) * (1.0 - w_short * short_ratio)
 
@@ -310,8 +302,7 @@ def match_hint(tracks, hint):
     return best if best is not None and best_d < 200 else None
 
 
-def lock_target(all_dets, W, H, fps=30.0, thr_h=80.0, target_hint=None,
-                verbose=False):
+def lock_target(all_dets, W, H, thr_h=80.0, target_hint=None, verbose=False):
     n = len(all_dets)
     tracks = build_tracks(all_dets)
     if verbose:
@@ -346,13 +337,10 @@ def lock_target(all_dets, W, H, fps=30.0, thr_h=80.0, target_hint=None,
     for k, b in t["frames"]:
         boxes[k] = b
 
-    # 说明：试过「主轨迹断掉后按时间/尺寸/位置连续性把新轨迹接回来」，
-    # 实测 7 条视频接了 0 段（断点处的轨迹往往不满足连续性条件），
-    # 无法证明有效，因此已移除，不留未验证的改动。
     if verbose:
         print(f"    自动锁定 #{ti} ({len(t['frames'])} 帧, 得分 {sc:.3f})")
         for s, i, d in scored[:3]:
-            if not d:      # 短轨迹 detail 为空
+            if not d:
                 print(f"      #{i}: {s:.3f} (轨迹太短)")
                 continue
             print(f"      #{i}: {s:.3f} k={d.get('k_range','?')} "
@@ -368,21 +356,3 @@ def lock_target(all_dets, W, H, fps=30.0, thr_h=80.0, target_hint=None,
                    "detail": det,
                    "candidates": [{"idx": i, "score": round(s, 3), "detail": d}
                                   for s, i, d in scored[:5]]}
-
-
-def usable_detections(all_dets, W, H, thr_h, edge_px=None):
-    """
-    把每帧检测框里「能当起点」的那些挑出来（完整人体、不贴边、够大）。
-
-    2026-11-24：这条素材的 SAM2 种子是 [0,1455,9,1630] —— 9 px 宽、贴左边缘，
-    是拍摄者身体露出来的一小条。起点不合格，后面无论如何都会跟错。
-    """
-    out = []
-    for dets in all_dets:
-        keep = []
-        for b in dets:
-            ok, _ = box_quality(b, W, H, thr_h, edge_px)
-            if ok:
-                keep.append(b)
-        out.append(keep)
-    return out

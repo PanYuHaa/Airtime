@@ -18,15 +18,9 @@ import numpy as np
 
 from .. import cfg as CFG
 from .. import time_contract as TC
-from ..cfg import CONFIGS_DIR, DATA_DIR, OUTPUT_DIR
+from ..cfg import DATA_DIR
 
-PROJ = CONFIGS_DIR.parent
 VIDEOS = DATA_DIR / "videos"
-OUT = OUTPUT_DIR / "pkg"
-
-TARGET_FPS = 30
-SHORT_SIDE = 1080
-
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
 
 
@@ -81,15 +75,23 @@ def probe(path):
             "hdr": bool(hdr), "hdr_transfer": tr if hdr else None}
 
 
-def detect_cuts(video, mult=4.0, abs_min=0.35):
-    """保守镜头切分：只认非常强的突变"""
+def detect_cuts(video, mult=None, abs_min=None, sample_max=None):
+    """保守镜头切分：只认非常强的突变。参数默认从 configs/pipeline.json 读取。"""
+    sd_cfg = CFG.require("m0_preprocess", "shot_detect")
+    if mult is None:
+        mult = float(sd_cfg["mult"])
+    if abs_min is None:
+        abs_min = float(sd_cfg["abs_min"])
+    if sample_max is None:
+        sample_max = int(sd_cfg["sample_max"])
+
     cap = cv2.VideoCapture(str(video))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if n < 20:
         cap.release()
         return [], n
 
-    step = max(1, n // 300)
+    step = max(1, n // max(sample_max, 1))
     hists, idxs = [], []
     for i in range(0, n, step):
         cap.set(cv2.CAP_PROP_POS_FRAMES, i)
@@ -119,11 +121,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--videos", default=str(VIDEOS), help="视频文件夹")
     ap.add_argument("--list", default="", help="清单 videos.json（默认用项目自带的）")
-    ap.add_argument("--out", default=str(OUT), help="输出文件夹")
+    ap.add_argument("--out", default=str(CFG.default_out()), help="输出文件夹")
     ap.add_argument("--only", default="")
     ap.add_argument("--slowmo-factor", type=float, default=None,
                     help="慢放倍率（如 1.0=常速，4.0=4倍慢放；未指定时不确认真实物理时间）")
     a = ap.parse_args()
+
+    target_fps = int(CFG.require("m0_preprocess", "target_fps"))
+    short_side = int(CFG.require("m0_preprocess", "short_side"))
+    hdr_model_in = CFG.require("m0_preprocess", "hdr.model_input")
+    pq_tonemap = CFG.require("m0_preprocess", "hdr.pq_tonemap")
+    sd_cfg = CFG.require("m0_preprocess", "shot_detect")
+    min_shot_frames = int(sd_cfg["min_shot_frames"])
+    main_shot_min_cover = float(sd_cfg["main_shot_min_cover"])
 
     videos_dir = Path(a.videos)
     out = Path(a.out)
@@ -189,20 +199,29 @@ def main():
         #
         # 但 PQ(smpte2084) 不同 —— 它不向下兼容，当普通视频看是错的，
         # 必须先色调映射再进模型。现有素材里没有 PQ，规则保留。
+        tr_kind = (
+            "pq" if info.get("hdr_transfer") == "smpte2084"
+            else "hlg" if info.get("hdr")
+            else "sdr"
+        )
+        in_mode = hdr_model_in[tr_kind]
         hdr_chain = ""
-        if info.get("hdr_transfer") == "smpte2084":
-            hdr_chain = ("zscale=tin=smpte2084:t=linear:npl=1000,"
+        if in_mode == "tonemap":
+            op = pq_tonemap["operator"]
+            npl = pq_tonemap["npl"]
+            tin = "smpte2084" if tr_kind == "pq" else "arib-std-b67"
+            hdr_chain = (f"zscale=tin={tin}:t=linear:npl={npl},"
                          "format=gbrpf32le,zscale=p=bt709,"
-                         "tonemap=tonemap=mobius:desat=0,"
+                         f"tonemap=tonemap={op}:desat=0,"
                          "zscale=t=bt709:m=bt709:r=tv,")
         vf = (hdr_chain +
-              f"scale='if(gt(iw,ih),-2,{SHORT_SIDE})':'if(gt(iw,ih),{SHORT_SIDE},-2)'"
-              f":flags=lanczos,fps={TARGET_FPS},format=yuv420p")
+              f"scale='if(gt(iw,ih),-2,{short_side})':'if(gt(iw,ih),{short_side},-2)'"
+              f":flags=lanczos,fps={target_fps},format=yuv420p")
 
         if info.get("hdr"):
-            branch = ("PQ → 色调映射到 SDR（PQ 不向下兼容，必须映射）"
-                      if info.get("hdr_transfer") == "smpte2084"
-                      else "HLG → 保持现状（实测不映射识别最好）")
+            branch = (f"{tr_kind.upper()} → {in_mode}"
+                      + (f" ({pq_tonemap['operator']} npl={pq_tonemap['npl']})"
+                         if in_mode == "tonemap" else ""))
             print(f"  HDR: {info['color_transfer']} / "
                   f"{info['color_primaries']} / {info['pix_fmt']}"
                   f" → {branch}", flush=True)
@@ -239,15 +258,20 @@ def main():
               flush=True)
 
         # 镜头切分（保守）
-        cuts, _ = detect_cuts(dst)
+        cuts, _ = detect_cuts(
+            dst,
+            mult=float(sd_cfg["mult"]),
+            abs_min=float(sd_cfg["abs_min"]),
+            sample_max=int(sd_cfg["sample_max"]),
+        )
         if cuts:
             bounds = [0] + cuts + [on]
             segs = [(bounds[i], bounds[i+1]-1) for i in range(len(bounds)-1)]
-            segs = [(s, e) for s, e in segs if e - s + 1 >= 15]
+            segs = [(s, e) for s, e in segs if e - s + 1 >= min_shot_frames]
             if segs:
                 main = max(segs, key=lambda x: x[1]-x[0])
                 cover = (main[1]-main[0]+1) / on
-                if cover < 0.6:
+                if cover < main_shot_min_cover:
                     print(f"  切分: {len(segs)} 段, 主镜头仅 {cover*100:.0f}% → 保留整段", flush=True)
                     main = (0, on-1)
                 else:
@@ -262,23 +286,23 @@ def main():
         # 构建精确时序契约（源帧号 / PTS / VFR 检测 / 慢放倍率）
         slowmo = v.get("slowmo_factor") if v.get("slowmo_factor") is not None else a.slowmo_factor
         src_tl = TC.probe_source_timeline(src)
-        t_contract = TC.build_time_contract(src_tl, clip_frames=on, clip_fps=TARGET_FPS, slowmo_factor=slowmo)
+        t_contract = TC.build_time_contract(src_tl, clip_frames=on, clip_fps=target_fps, slowmo_factor=slowmo)
         (out / "frames" / f"{vid}.json").write_text(
             json.dumps(t_contract, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
         meta = {
             "video": vid, "file": v["file"],
+            "source_path": str(src.resolve()),
             "camera": camera, "static_cam": camera == "tripod",
-            "sport": v.get("sport"),        # 产品 ① 不需要，缺省 None
             "time_contract": t_contract["summary"],
             "rotation_deg": info["rotation"],
             "coded_size": [info["coded_w"], info["coded_h"]],
             "display_size": [info["disp_w"], info["disp_h"]],
             "output_size": [ow, oh],
             "orientation": "portrait" if got_portrait else "landscape",
-            "fps": TARGET_FPS, "frames": on,
-            "duration": round(on / TARGET_FPS, 3),
+            "fps": target_fps, "frames": on,
+            "duration": round(on / target_fps, 3),
             "main_shot": [main[0], main[1]],
             "main_shot_frames": main[1] - main[0] + 1,
             "shot_cuts": cuts,
@@ -324,12 +348,12 @@ def main():
         print(f"{vid:<9} {m['rotation_deg']:>3}° {m['coded_size'][0]}x{m['coded_size'][1]:<6} "
               f"{o[0]}x{o[1]:<6} {m['orientation'][:5]:<6} {m['frames']:>4} "
               f"{ms[0]}-{ms[1]}", flush=True)
-        if o[0] != SHORT_SIDE and o[1] != SHORT_SIDE:
-            bad.append(f"{vid}: 短边非 1080")
+        if o[0] != short_side and o[1] != short_side:
+            bad.append(f"{vid}: 短边非 {short_side}")
     if bad:
         print(f"\n⚠ {bad}")
     else:
-        print(f"\n✓ 全部短边 = {SHORT_SIDE}")
+        print(f"\n✓ 全部短边 = {short_side}")
 
 
 if __name__ == "__main__":

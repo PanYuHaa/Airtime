@@ -55,7 +55,7 @@ def main() -> int:
         epilog=__doc__,
     )
     ap.add_argument("video", help="输入视频（mp4 / mov）")
-    ap.add_argument("--out", default=str(cfg.OUTPUT_DIR / "default"),
+    ap.add_argument("--out", default=str(cfg.default_out()),
                     help="输出目录")
     ap.add_argument("--stage", default="overlay",
                     choices=STAGES + ["all"],

@@ -106,6 +106,7 @@ PIPELINE_SCHEMA: dict[str, Any] = {
             "abs_min": _NUM,
             "sample_max": int,
             "min_shot_frames": int,
+            "main_shot_min_cover": _NUM,
         },
     },
     "m1_track": {
@@ -114,8 +115,9 @@ PIPELINE_SCHEMA: dict[str, Any] = {
         "height_hysteresis": _NUM,
         "max_gap_sec": _NUM,
         "min_segment_frames": int,
+        "detector": {"score_thr": _NUM, "input_size": list},
         "assoc": {"cost_max": _NUM, "max_miss_frames": int},
-        "sam2": {"enabled": bool, "model": str, "jpeg_quality": int, "short_side": int},
+        "sam2": {"enabled": bool, "checkpoint": str, "jpeg_quality": int, "short_side": int},
         "lock": {
             "edge_px": _NUM,
             "min_aspect": _NUM,
@@ -124,9 +126,9 @@ PIPELINE_SCHEMA: dict[str, Any] = {
             "min_track_ratio": _NUM,
             "penalty_edge": _NUM,
             "penalty_short": _NUM,
+            "penalty_jump": _NUM,
             "weight_duration": _NUM,
             "sam2_supervise_sec": _NUM,
-            "sam2_iou_min": _NUM,
             "sam2_drift_ratio": _NUM,
             "suspect_mean_conf": _NUM,
             "suspect_detect_pct": _NUM,
@@ -138,6 +140,7 @@ PIPELINE_SCHEMA: dict[str, Any] = {
             "conf_min": _NUM,
             "tilt_deg": _NUM,
             "angles": list,
+            "min_gain": _NUM,
         },
     },
     "m3_gemx": {
@@ -147,14 +150,11 @@ PIPELINE_SCHEMA: dict[str, Any] = {
     },
     "m3f_fusion": {
         "conf_min": _NUM,
-        "max_dist_body_ratio": _NUM,
         "smooth_window_sec": _NUM,
         "long_lpf_sec": _NUM,
         "final_smooth": {"enabled": bool, "window_sec": _NUM},
         "light_smooth": {"enabled": bool, "window_frames": int},
-        "jump_threshold_body_ratio": _NUM,
         "max_resid_gap_sec": _NUM,
-        "window_overlap_sec": _NUM,
         "bone_len_tolerance": _NUM,
         "reliability": {
             "time_continuity_ratio": _NUM,
@@ -164,7 +164,6 @@ PIPELINE_SCHEMA: dict[str, Any] = {
         "quality_gate": {
             "enabled": bool,
             "max_bone_ratio": _NUM,
-            "downgrade_to": str,
             "reason": str,
             "warn_ratio_of_skeleton": _NUM,
         },
@@ -209,10 +208,6 @@ PIPELINE_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    # Legacy sections pending cleanup in #7 (A18)
-    "m4_ski": dict,
-    "m5_cog": dict,
-    "m6_rotation": dict,
 }
 
 STYLE_SCHEMA: dict[str, Any] = {
@@ -225,9 +220,8 @@ STYLE_SCHEMA: dict[str, Any] = {
         "line_px_per_720": _NUM,
         "halo_extra_px": _NUM,
         "joint_radius_per_720": _NUM,
-        "inferred_alpha": _NUM,
+        "track_dot": str,
     },
-    "accent": {"com": str, "axis": str, "ski": str, "spin_axis": str},
     "hud": {
         "bg": str,
         "bg_alpha": _NUM,
@@ -235,21 +229,6 @@ STYLE_SCHEMA: dict[str, Any] = {
         "sub": str,
         "font": str,
         "radius_px": _NUM,
-    },
-    "scene3d": {
-        "background": str,
-        "grid": str,
-        "body": str,
-        "body_right": str,
-        "ski": str,
-        "ski_edge": str,
-    },
-    "chart": {
-        "line": str,
-        "line2": str,
-        "accent": str,
-        "grid": str,
-        "mark": str,
     },
 }
 
@@ -271,7 +250,6 @@ def validate_pipeline_config(doc: object) -> list[str]:
         PIPELINE_SCHEMA,
         prefix="pipeline.json",
         errors=errors,
-        optional_keys={"m4_ski", "m5_cog", "m6_rotation"},
     )
     if errors:
         return errors
