@@ -8,6 +8,7 @@
   3. **镜头切分保守化**：主镜头覆盖 < 60% 时保留整段（避免误切掉落地段）
   4. 转码后用 cv2 实测尺寸并校验，与 meta 一致
 """
+import hashlib
 import json
 import subprocess
 import time
@@ -17,8 +18,30 @@ import cv2
 import numpy as np
 
 from .. import cfg as CFG
+from .. import stage as STG
 from .. import time_contract as TC
 from ..cfg import DATA_DIR
+
+
+def compute_source_sig(path: Path) -> str:
+    """基于文件大小、mtime 与首尾 64KB 内容计算源视频签名（D01）。"""
+    st = path.stat()
+    h = hashlib.sha256()
+    h.update(f"{st.st_size}:{st.st_mtime_ns}:".encode())
+    with path.open("rb") as f:
+        head = f.read(65536)
+        h.update(head)
+        if st.st_size > 65536:
+            f.seek(max(0, st.st_size - 65536))
+            h.update(f.read(65536))
+    return h.hexdigest()[:20]
+
+
+def compute_transcode_sig(vf: str, target_fps: int, short_side: int) -> str:
+    """计算转码参数签名（D01）。"""
+    h = hashlib.sha256()
+    h.update(f"{vf}|fps={target_fps}|short={short_side}".encode())
+    return h.hexdigest()[:20]
 
 VIDEOS = DATA_DIR / "videos"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
@@ -152,6 +175,7 @@ def main():
     (out / "frames").mkdir(parents=True, exist_ok=True)
 
     index = {}
+    stage_res = STG.StageResult()
 
     for v in vcfg["videos"]:
         vid = v["id"]
@@ -161,6 +185,7 @@ def main():
         src = videos_dir / v["file"]
         if not src.exists():
             print(f"  x {vid}: 源不存在 {src}", flush=True)
+            stage_res.record_fail(vid, f"源视频不存在: {src}")
             continue
 
         dst = out / "clips" / f"{vid}.mp4"
@@ -226,7 +251,25 @@ def main():
                   f"{info['color_primaries']} / {info['pix_fmt']}"
                   f" → {branch}", flush=True)
 
-        if not dst.exists():
+        source_sig = compute_source_sig(src)
+        transcode_sig = compute_transcode_sig(vf, target_fps, short_side)
+        prev_meta = None
+        if meta_p.is_file():
+            try:
+                prev_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                prev_meta = None
+
+        cache_hit = (
+            dst.is_file()
+            and isinstance(prev_meta, dict)
+            and prev_meta.get("source_sig") == source_sig
+            and prev_meta.get("transcode_sig") == transcode_sig
+        )
+
+        if not cache_hit:
+            if dst.is_file():
+                print("  ↻ 源视频或转码参数已变更，重新转码", flush=True)
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
                    "-vf", vf, "-fps_mode", "cfr",
                    "-c:v", "libx264", "-crf", "18", "-preset", "fast",
@@ -236,11 +279,13 @@ def main():
                    "-an", str(dst)]
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
-                print(f"  x 转码失败: {r.stderr[-300:]}", flush=True)
+                err = r.stderr[-300:]
+                print(f"  x 转码失败: {err}", flush=True)
+                stage_res.record_fail(vid, f"ffmpeg 转码失败: {err}")
                 continue
             print("  ✓ 转码", flush=True)
         else:
-            print("  -- 已存在", flush=True)
+            print("  -- 命中缓存（source_sig / transcode_sig 一致）", flush=True)
 
         # 实测输出尺寸
         cap = cv2.VideoCapture(str(dst))
@@ -294,6 +339,8 @@ def main():
         meta = {
             "video": vid, "file": v["file"],
             "source_path": str(src.resolve()),
+            "source_sig": source_sig,
+            "transcode_sig": transcode_sig,
             "camera": camera, "static_cam": camera == "tripod",
             "time_contract": t_contract["summary"],
             "rotation_deg": info["rotation"],
@@ -329,12 +376,20 @@ def main():
             ) if info.get("hdr") else None,
             "sec": round(time.time() - _t_vid, 1),
         }
+        if cache_hit and isinstance(prev_meta, dict) and "target_suspect" in prev_meta:
+            meta["target_suspect"] = prev_meta["target_suspect"]
         meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2),
                           encoding="utf-8")
         index[vid] = meta
+        stage_res.record_ok(vid, meta)
 
     (out / "index.json").write_text(
         json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if only:
+        for req_vid in only:
+            if req_vid not in index and not any(f["video"] == req_vid for f in stage_res.failed):
+                stage_res.record_fail(req_vid, "清单中未找到该视频 ID")
 
     print(f"\n{'='*74}")
     print(f"  完成 {len(index)} 条")
@@ -354,7 +409,8 @@ def main():
         print(f"\n⚠ {bad}")
     else:
         print(f"\n✓ 全部短边 = {short_side}")
+    return STG.finish("prep", out, stage_res, require_nonempty=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

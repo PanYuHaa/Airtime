@@ -22,6 +22,7 @@ import numpy as np
 
 from .. import cfg as CFG
 from .. import det_deterministic as DET
+from .. import stage as STG
 from ..cfg import RTMPOSE_ONNX
 
 HALPE26_URL = ("https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/"
@@ -99,6 +100,36 @@ def inverse_points(kpts, M_inv):
     return out
 
 
+def compute_target_suspect(
+    mean_conf: float,
+    tracking: list[dict],
+    *,
+    conf_thr: float | None = None,
+    detect_pct_thr: float | None = None,
+) -> dict:
+    """目标可疑自检（B07 / D2-a）：仅写元数据，不修改骨架。"""
+    lock_cfg = CFG.require("m1_track", "lock")
+    if conf_thr is None:
+        conf_thr = float(lock_cfg["suspect_mean_conf"])
+    if detect_pct_thr is None:
+        detect_pct_thr = float(lock_cfg["suspect_detect_pct"])
+
+    n = len(tracking)
+    n_det = sum(1 for f in tracking if isinstance(f, dict) and f.get("source") == "detect")
+    detect_pct = round(n_det / n * 100.0, 1) if n > 0 else 0.0
+    reasons: list[str] = []
+    if mean_conf < conf_thr:
+        reasons.append(f"mean_conf={mean_conf:.3f} < {conf_thr}")
+    if detect_pct < detect_pct_thr:
+        reasons.append(f"detect_pct={detect_pct:.1f}% < {detect_pct_thr}%")
+    return {
+        "flag": bool(reasons),
+        "mean_conf": round(float(mean_conf), 4),
+        "detect_pct": detect_pct,
+        "reasons": reasons,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", default="")
@@ -137,10 +168,13 @@ def main():
     out = Path(a.out)
     (out / "pose2d").mkdir(parents=True, exist_ok=True)
 
-    index = json.load(open(pkg / "index.json", encoding="utf-8"))
+    index_p = pkg / "index.json"
+    if not index_p.is_file():
+        print(f"  x 缺少 {index_p}", flush=True)
+        return 1
+    index = json.load(open(index_p, encoding="utf-8"))
     only = [x for x in a.only.split(",") if x]
-
-    results = {}
+    stage_res = STG.StageResult()
 
     for vid in sorted(index):
         if only and vid not in only:
@@ -150,6 +184,7 @@ def main():
         trk_p = trk_dir / f"{vid}.json"
         if not video.exists() or not trk_p.exists():
             print(f"  x {vid}: 缺视频或跟踪", flush=True)
+            stage_res.record_fail(vid, "缺少 clip 或 tracking 文件")
             continue
 
         tracking = json.load(open(trk_p, encoding="utf-8"))
@@ -240,21 +275,36 @@ def main():
         print(f"  识别 {n_skel} 帧, 旋转重识别 {n_rot_retry} 次 "
               f"({time.time()-t0:.0f}s)", flush=True)
 
-        # 统计置信度
+        # 统计置信度与目标可疑自检（B07 / D2-a）
         valid = np.isfinite(scores_all[:, :17]).all(axis=1)
-        mean_conf = float(np.nanmean(scores_all[valid, :17])) if valid.any() else 0
+        mean_conf = float(np.nanmean(scores_all[valid, :17])) if valid.any() else 0.0
+        suspect = compute_target_suspect(mean_conf, tracking)
         print(f"  平均置信度: {mean_conf:.3f} ({valid.sum()} 帧有效)", flush=True)
+        if suspect["flag"]:
+            print(f"  ⚠ target_suspect=true: {', '.join(suspect['reasons'])}", flush=True)
 
-        results[vid] = {
+        # 回写 target_suspect 到 meta/<vid>.json
+        meta_p = pkg / "meta" / f"{vid}.json"
+        if meta_p.is_file():
+            try:
+                meta_doc = json.loads(meta_p.read_text(encoding="utf-8"))
+                meta_doc["target_suspect"] = suspect
+                meta_p.write_text(
+                    json.dumps(meta_doc, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                print(f"  ⚠ 回写 meta target_suspect 失败: {exc}", flush=True)
+
+        stage_res.record_ok(vid, {
             "frames": n, "skeleton_frames": n_skel,
             "rot_retry": n_rot_retry,
             "mean_conf": round(mean_conf, 4),
+            "target_suspect": suspect,
             "sec": round(time.time()-t0, 1),
-        }
+        })
 
-    (out / "pose2d_stats.json").write_text(
-        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-
+    results = stage_res.ok
     print(f"\n{'='*70}")
     print(f"  完成 {len(results)} 条")
     print(f"{'='*70}")
@@ -263,7 +313,8 @@ def main():
     for vid, s in results.items():
         print(f"{vid:<9} {s['frames']:>4} {s['skeleton_frames']:>7} "
               f"{s['rot_retry']:>7} {s['mean_conf']:>7.3f}", flush=True)
+    return STG.finish("pose2d", out, stage_res, require_nonempty=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

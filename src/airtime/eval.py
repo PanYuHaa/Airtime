@@ -126,7 +126,7 @@ def _discover_videos(run_dir: Path) -> list[str]:
     ):
         doc = _read_json(run_dir / stat_name)
         if isinstance(doc, dict):
-            vids.update(doc.keys())
+            vids.update(k for k in doc.keys() if not str(k).startswith("_"))
 
     skel_dir = run_dir / "skeleton"
     if skel_dir.is_dir():

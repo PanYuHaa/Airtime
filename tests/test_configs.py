@@ -117,11 +117,8 @@ def test_pipeline_config_keys_are_consumed_by_code() -> None:
         for p in sorted((cfg.REPO_ROOT / "src" / "airtime").rglob("*.py"))
     )
     doc = cfg.load_pipeline_config(use_cache=False)
-    # 待后续 PR 消费的键：target_suspect 在 PR-3(#8)，m8_render.color.* 在 PR-5(#10)
-    deferred_prefixes = (
-        "m1_track.lock.suspect_",
-        "m8_render.color.",
-    )
+    # 待后续 PR 消费的键：m8_render.color.* 在 PR-5(#10)
+    deferred_prefixes = ("m8_render.color.",)
     missing: list[str] = []
     for full_path in _leaf_keys(doc):
         if any(full_path.startswith(dp) for dp in deferred_prefixes):

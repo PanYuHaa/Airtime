@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from . import cfg
 
@@ -45,6 +47,30 @@ def _check_deps() -> list[str]:
         except ImportError:
             missing.append(mod)
     return missing
+
+
+def build_single_video_manifest(
+    video: Path,
+    videos_cfg: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """为单视频入口构建确定性临时清单（C02），避免被已有 configs/videos.json 静默跳过。"""
+    entry: dict[str, Any] | None = None
+    if isinstance(videos_cfg, dict):
+        for item in videos_cfg.get("videos", []):
+            if isinstance(item, dict) and item.get("file") == video.name:
+                entry = dict(item)
+                break
+    if entry is None:
+        entry = {"id": video.stem, "file": video.name, "camera": "handheld"}
+    vid = str(entry["id"])
+    return vid, {"videos": [entry]}
+
+
+def _load_optional_videos_cfg() -> dict[str, Any] | None:
+    try:
+        return cfg.load_videos_config()
+    except FileNotFoundError:
+        return None
 
 
 def main() -> int:
@@ -92,7 +118,14 @@ def main() -> int:
     upto = STAGES.index(stop) + 1
     todo = STAGES[:upto]
 
-    print(f"输入视频: {video}")
+    vid, manifest = build_single_video_manifest(video, _load_optional_videos_cfg())
+    manifest_p = out / "_input_manifest.json"
+    manifest_p.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    print(f"输入视频: {video} (id={vid})")
     print(f"输出目录: {out}")
     print(f"执行阶段: {' -> '.join(todo)}")
 
@@ -100,35 +133,59 @@ def main() -> int:
     pkg = out
 
     if "prep" in todo:
-        rc = _run_stage("m0_prep.py", ["--videos", str(video.parent),
-                                       "--out", str(pkg), "--only", video.stem])
+        rc = _run_stage("m0_prep.py", [
+            "--videos", str(video.parent),
+            "--list", str(manifest_p),
+            "--out", str(pkg),
+            "--only", vid,
+        ])
         if rc != 0:
             return rc
 
     if "track" in todo:
-        rc = _run_stage("m1_track.py", ["--pkg", str(pkg), "--out", str(pkg)])
+        rc = _run_stage("m1_track.py", [
+            "--pkg", str(pkg),
+            "--out", str(pkg),
+            "--only", vid,
+            "--device", args.device,
+        ])
         if rc != 0:
             return rc
 
     if "pose2d" in todo:
-        rc = _run_stage("m2_pose2d.py", ["--track", str(pkg),
-                                         "--out", str(pkg),
-                                         "--device", args.device])
+        rc = _run_stage("m2_pose2d.py", [
+            "--track", str(pkg),
+            "--out", str(pkg),
+            "--only", vid,
+            "--device", args.device,
+        ])
         if rc != 0:
             return rc
 
     if "gemx" in todo:
-        rc = _run_stage("m3_gemx.py", ["--pkg", str(pkg), "--out", str(pkg)])
+        rc = _run_stage("m3_gemx.py", [
+            "--pkg", str(pkg),
+            "--out", str(pkg),
+            "--only", vid,
+            "--device", args.device,
+        ])
         if rc != 0:
             return rc
 
     if "fuse" in todo:
-        rc = _run_stage("m3f_fuse.py", ["--out", str(pkg)])
+        rc = _run_stage("m3f_fuse.py", [
+            "--out", str(pkg),
+            "--only", vid,
+        ])
         if rc != 0:
             return rc
 
     if "overlay" in todo:
-        rc = _run_stage("m8_overlay.py", ["--pkg", str(pkg), "--out", str(pkg)])
+        rc = _run_stage("m8_overlay.py", [
+            "--pkg", str(pkg),
+            "--out", str(pkg),
+            "--only", vid,
+        ])
         if rc != 0:
             return rc
 
@@ -136,6 +193,21 @@ def main() -> int:
     print(f"\n{'=' * 70}")
     print(f"  ✓ 完成，用时 {dt:.1f}s")
     print(f"  输出: {pkg}")
+    seg_p = pkg / "segments" / f"{vid}.json"
+    if seg_p.is_file():
+        sam2_st = json.loads(seg_p.read_text(encoding="utf-8")).get("stats", {}).get("sam2_status")
+        if isinstance(sam2_st, dict):
+            print(f"  SAM2 状态: {sam2_st.get('status')} (filled={sam2_st.get('filled', 0)})"
+                  + (f" — {sam2_st['reason']}" if sam2_st.get("reason") else ""))
+    meta_p = pkg / "meta" / f"{vid}.json"
+    if meta_p.is_file():
+        suspect = json.loads(meta_p.read_text(encoding="utf-8")).get("target_suspect")
+        if isinstance(suspect, dict):
+            flag_str = "⚠ 可疑" if suspect.get("flag") else "正常"
+            print(
+                f"  目标自检: {flag_str} "
+                f"(mean_conf={suspect.get('mean_conf')}, detect_pct={suspect.get('detect_pct')}%)"
+            )
     skel = pkg / "skeleton"
     if skel.is_dir():
         js = sorted(skel.glob("*.json"))
