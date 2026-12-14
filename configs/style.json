@@ -18,5 +18,18 @@
     "sub": "#A7B0BC",
     "font": "-apple-system, 'SF Pro Text', 'Inter', 'PingFang SC', sans-serif",
     "radius_px": 10
+  },
+  "takeoff": {
+    "walkline": "#30D158",
+    "walkline_lip": "#FF9F0A",
+    "plumb_line": "#FFD60A",
+    "knee_left": "#0A84FF",
+    "knee_right": "#FF9F0A",
+    "knee_mean": "#FFFFFF",
+    "velocity_fill": "#0A84FF",
+    "grade_full": "#30D158",
+    "grade_partial": "#FFD60A",
+    "grade_none": "#FF453A",
+    "grade_absorb": "#BF5AF2"
   }
 }

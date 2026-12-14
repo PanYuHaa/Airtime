@@ -145,6 +145,101 @@
       "swap_ratio": 0.85
     }
   },
+  "m7_takeoff": {
+    "_说明": "M7 滑雪起跳走线（髋中心到地面垂足轨迹）与膝关节发力曲线分析。全视频通用参数，代码内不得硬编码门限。",
+    "event_detect": {
+      "_说明": "多段起跳/离台事件自动检测。融合 GEM-X 足部触地信号 contact 与背景补偿垂向运动学弧线。",
+      "contact_on_thr": 0.55,
+      "contact_off_thr": 0.30,
+      "contact_smooth_frames": 3,
+      "min_air_frames": 4,
+      "min_event_gap_frames": 10,
+      "min_ground_between_events_frames": 6,
+      "min_approach_frames": 4,
+      "refine_window_frames": 3,
+      "kinematics_vy_thr_body_per_s": 0.60,
+      "kinematics_ay_min_body_per_s2": 1.2,
+      "kinematics_strong_contact_suppress_thr": 0.82,
+      "max_approach_sec": 2.5,
+      "post_landing_margin_frames": 3
+    },
+    "walkline": {
+      "_说明": "上道具/跳台走线：取左右髋中点 (LeftLeg+RightLeg)/2 沿真竖直方向垂落到双脚雪面，移动镜头在脚底支撑带提取光流并用分镜头有界卡尔曼-RTS 滤波保证连贯。",
+      "prefer_3d_gravity": false,
+      "max_3d_gravity_roll_deg": 18.0,
+      "ground_smooth_frames": 3,
+      "trail_spatial_smooth_iters": 2,
+      "persist_after_takeoff_sec": 1.5,
+      "homography": {
+        "max_corners": 280,
+        "quality_level": 0.01,
+        "snow_quality_level": 0.004,
+        "use_clahe": true,
+        "min_distance_px": 14,
+        "bbox_mask_pad_ratio": 0.14,
+        "snow_region_top_ratio": 0.50,
+        "support_band_above_feet_ratio": 0.05,
+        "two_layer_ransac": true,
+        "fallback_macro_speed_min_px": 15.0,
+        "fallback_min_cos_align": 0.15,
+        "duplicate_frame_diff_thr": 0.8,
+        "scene_cut_diff_thr": 42.0,
+        "fb_err_max_px": 2.0,
+        "ransac_reproj_thr_px": 3.5,
+        "min_inliers": 10,
+        "min_inlier_ratio": 0.32,
+        "scale_min": 0.92,
+        "scale_max": 1.08,
+        "max_rot_deg_per_frame": 8.0,
+        "max_persp_norm": 0.002
+      },
+      "kalman": {
+        "enabled": true,
+        "cam_process_std_px": 6.5,
+        "cam_meas_std_px": 6.0,
+        "cam_innovation_gate_sigma": 3.2,
+        "max_bridge_gap_frames": 18,
+        "snow_y_process_std_px": 6.0,
+        "snow_y_meas_std_px": 8.0,
+        "trail_process_std_px": 4.0,
+        "trail_meas_std_px": 8.0
+      }
+    },
+    "knee_angle": {
+      "_说明": "起跳瞬间大腿小腿夹角（膝内角：伸直=180°，起跳伸展 Δθ > 0）及爆发/持续发力判据。所有阈值均可在此标定。",
+      "prefer_3d": true,
+      "smooth_window_frames": 3,
+      "pre_search_sec": 0.8,
+      "post_margin_sec": 0.10,
+      "peak_pre_window_sec": 0.15,
+      "no_pop_max_deg": 10.0,
+      "full_pop_min_deg": 25.0,
+      "absorb_min_deg": 10.0,
+      "ollie_stagger_diff_deg": 8.0,
+      "ollie_phase_lag_sec": 0.10,
+      "power_profile": {
+        "explosive_max_t10_90_s": 0.18,
+        "explosive_min_peak_vel_deg_s": 180.0,
+        "explosive_burstiness_min": 2.2,
+        "explosive_burstiness_max_t10_90_s": 0.25,
+        "sustained_min_t10_90_s": 0.26,
+        "sustained_burstiness_max": 1.7,
+        "shape_only_explosive_burstiness_min": 2.0,
+        "shape_only_explosive_conc30_min": 0.55,
+        "shape_only_sustained_burstiness_max": 1.55,
+        "shape_only_sustained_conc30_max": 0.42
+      }
+    },
+    "render": {
+      "walkline_px_per_720": 3.2,
+      "plumb_px_per_720": 1.8,
+      "pip_enabled": true,
+      "pip_width_ratio": 0.30,
+      "pip_height_ratio": 0.24,
+      "chart_width_px": 1400,
+      "chart_height_px": 820
+    }
+  },
   "m8_render": {
     "_说明": "骨架叠加视频渲染参数。配色来自 configs/style.json；输出视频色彩格式跟随原片（HDR 输出主版本 + SDR 分享版，SDR 仅输出一份）。",
     "line_px_per_720": 2.4,

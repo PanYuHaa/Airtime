@@ -38,7 +38,10 @@
    M3F 融合 ───── 2D/3D 相似变换对齐 + 双模型互证校正 + 骨长/质量门保护
       │
       ▼
-   M8 叠加渲染 ── 对齐 style.json 样式，SDR 输出 bt709 / HDR 输出 10-bit 主版本 + SDR 分享版
+   M7 起跳分析 ── 多段起跳检测 + 髋垂足雪面/道具走线 + 膝关节发力曲线
+      │
+      ▼
+   M8 叠加渲染 ── 对齐 style.json 样式（骨架 + 雪面走线 + 画中画曲线），SDR/HDR 色彩管理
 ```
 
 ### 核心特性
@@ -152,8 +155,11 @@ airtime input.mp4 --out runs/my_ski
 # 仅生成骨架数据，跳过叠加视频
 airtime input.mp4 --out runs/my_ski --no-overlay
 
-# 只运行到指定阶段（prep / track / pose2d / gemx / fuse / overlay）
-airtime input.mp4 --out runs/my_ski --stage fuse
+# 只运行到指定阶段（prep / track / pose2d / gemx / fuse / analyze / overlay）
+airtime input.mp4 --out runs/my_ski --stage analyze
+
+# 跳过 M7 起跳走线与曲线分析（仅纯骨架流程）
+airtime input.mp4 --out runs/my_ski --no-analysis
 
 # 指定推理设备（cuda / cpu）
 airtime input.mp4 --out runs/my_ski --device cuda
@@ -178,6 +184,7 @@ runs/my_ski/
 ├── work/                 M3 临时裁片、.pt 与块签名 sidecar (.json)
 ├── gem/                  M3 GEM-X 分块 3D 输出 (.npz)
 ├── skeleton/             ★ 最终融合骨架 (<vid>.json)
+├── analysis/             ★ M7 起跳走线与膝关节发力曲线 (<vid>.json + PNG 双曲线)
 ├── render/<vid>/         叠加视频（overlay.mp4；HDR 源片额外生成 overlay_sdr.mp4）
 └── *_stats.json          各阶段统计与失败记录（index.json 等）
 ```
@@ -228,6 +235,7 @@ python -m airtime.pipeline.m1_track --pkg runs/demo --out runs/demo --device cud
 python -m airtime.pipeline.m2_pose2d --track runs/demo --out runs/demo --device cuda
 python -m airtime.pipeline.m3_gemx --pkg runs/demo --out runs/demo --device cuda
 python -m airtime.pipeline.m3f_fuse --out runs/demo
+python -m airtime.pipeline.m7_takeoff --pkg runs/demo --out runs/demo
 python -m airtime.pipeline.m8_overlay --pkg runs/demo --out runs/demo
 ```
 
@@ -291,6 +299,8 @@ Airtime/
 │   ├── segments.py           骨架段切分与推理窗口合并（M1/M3F 共用）
 │   ├── stage.py              阶段结果汇总与退出码传播
 │   ├── time_contract.py      精确时序契约（PTS / VFR / 慢放物理时间）
+│   ├── takeoff_analysis.py   M7 多段起跳检测、走线稳定与膝关节发力核心算法
+│   ├── takeoff_viz.py        M7/M8 高清双曲线 PNG 与视频走线/画中画渲染
 │   ├── m1_lock.py            M1 运动特征目标锁定打分
 │   ├── det_deterministic.py  ONNX Runtime CUDA 确定性推理补丁
 │   └── pipeline/
@@ -302,7 +312,8 @@ Airtime/
 │       ├── m3_run_gemx.py    M3 GEM-X 独立推理子进程
 │       ├── m3_export.py      M3 GEM-X 预测结果导出 (.npz)
 │       ├── m3f_fuse.py       M3F 2D/3D 融合与质量门保护
-│       └── m8_overlay.py     M8 配置驱动 HDR/SDR 叠加渲染
+│       ├── m7_takeoff.py     M7 起跳走线与膝角发力分析阶段（纯 CPU）
+│       └── m8_overlay.py     M8 配置驱动 HDR/SDR 叠加渲染（含走线与画中画）
 ├── configs/                  pipeline.json / style.json / joint_names.json
 ├── docs/                     架构设计、数据契约、Docker 与开发规范
 ├── scripts/                  配置 Schema 校验脚本

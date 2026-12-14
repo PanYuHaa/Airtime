@@ -176,6 +176,97 @@ PIPELINE_SCHEMA: dict[str, Any] = {
         },
         "swap": {"enabled": bool, "swap_ratio": _NUM},
     },
+    "m7_takeoff": {
+        "event_detect": {
+            "contact_on_thr": _NUM,
+            "contact_off_thr": _NUM,
+            "contact_smooth_frames": int,
+            "min_air_frames": int,
+            "min_event_gap_frames": int,
+            "min_ground_between_events_frames": int,
+            "min_approach_frames": int,
+            "refine_window_frames": int,
+            "kinematics_vy_thr_body_per_s": _NUM,
+            "kinematics_ay_min_body_per_s2": _NUM,
+            "kinematics_strong_contact_suppress_thr": _NUM,
+            "max_approach_sec": _NUM,
+            "post_landing_margin_frames": int,
+        },
+        "walkline": {
+            "prefer_3d_gravity": bool,
+            "max_3d_gravity_roll_deg": _NUM,
+            "ground_smooth_frames": int,
+            "trail_spatial_smooth_iters": int,
+            "persist_after_takeoff_sec": _NUM,
+            "homography": {
+                "max_corners": int,
+                "quality_level": _NUM,
+                "snow_quality_level": _NUM,
+                "use_clahe": bool,
+                "min_distance_px": _NUM,
+                "bbox_mask_pad_ratio": _NUM,
+                "snow_region_top_ratio": _NUM,
+                "support_band_above_feet_ratio": _NUM,
+                "two_layer_ransac": bool,
+                "fallback_macro_speed_min_px": _NUM,
+                "fallback_min_cos_align": _NUM,
+                "duplicate_frame_diff_thr": _NUM,
+                "scene_cut_diff_thr": _NUM,
+                "fb_err_max_px": _NUM,
+                "ransac_reproj_thr_px": _NUM,
+                "min_inliers": int,
+                "min_inlier_ratio": _NUM,
+                "scale_min": _NUM,
+                "scale_max": _NUM,
+                "max_rot_deg_per_frame": _NUM,
+                "max_persp_norm": _NUM,
+            },
+            "kalman": {
+                "enabled": bool,
+                "cam_process_std_px": _NUM,
+                "cam_meas_std_px": _NUM,
+                "cam_innovation_gate_sigma": _NUM,
+                "max_bridge_gap_frames": int,
+                "snow_y_process_std_px": _NUM,
+                "snow_y_meas_std_px": _NUM,
+                "trail_process_std_px": _NUM,
+                "trail_meas_std_px": _NUM,
+            },
+        },
+        "knee_angle": {
+            "prefer_3d": bool,
+            "smooth_window_frames": int,
+            "pre_search_sec": _NUM,
+            "post_margin_sec": _NUM,
+            "peak_pre_window_sec": _NUM,
+            "no_pop_max_deg": _NUM,
+            "full_pop_min_deg": _NUM,
+            "absorb_min_deg": _NUM,
+            "ollie_stagger_diff_deg": _NUM,
+            "ollie_phase_lag_sec": _NUM,
+            "power_profile": {
+                "explosive_max_t10_90_s": _NUM,
+                "explosive_min_peak_vel_deg_s": _NUM,
+                "explosive_burstiness_min": _NUM,
+                "explosive_burstiness_max_t10_90_s": _NUM,
+                "sustained_min_t10_90_s": _NUM,
+                "sustained_burstiness_max": _NUM,
+                "shape_only_explosive_burstiness_min": _NUM,
+                "shape_only_explosive_conc30_min": _NUM,
+                "shape_only_sustained_burstiness_max": _NUM,
+                "shape_only_sustained_conc30_max": _NUM,
+            },
+        },
+        "render": {
+            "walkline_px_per_720": _NUM,
+            "plumb_px_per_720": _NUM,
+            "pip_enabled": bool,
+            "pip_width_ratio": _NUM,
+            "pip_height_ratio": _NUM,
+            "chart_width_px": int,
+            "chart_height_px": int,
+        },
+    },
     "m8_render": {
         "line_px_per_720": _NUM,
         "halo_extra_px": _NUM,
@@ -230,6 +321,19 @@ STYLE_SCHEMA: dict[str, Any] = {
         "font": str,
         "radius_px": _NUM,
     },
+    "takeoff": {
+        "walkline": str,
+        "walkline_lip": str,
+        "plumb_line": str,
+        "knee_left": str,
+        "knee_right": str,
+        "knee_mean": str,
+        "velocity_fill": str,
+        "grade_full": str,
+        "grade_partial": str,
+        "grade_none": str,
+        "grade_absorb": str,
+    },
 }
 
 
@@ -273,6 +377,36 @@ def validate_pipeline_config(doc: object) -> list[str]:
     ra = m3f["rigid_align"]
     if ra["scale_min"] >= ra["scale_max"]:
         errors.append("m3f_fusion.rigid_align.scale_min must be < scale_max")
+
+    m7 = doc["m7_takeoff"]
+    ev = m7["event_detect"]
+    if not (0.0 <= ev["contact_off_thr"] < ev["contact_on_thr"] <= 1.0):
+        errors.append("m7_takeoff.event_detect requires 0 <= contact_off_thr < contact_on_thr <= 1")
+    if not (ev["contact_on_thr"] <= ev["kinematics_strong_contact_suppress_thr"] <= 1.0):
+        errors.append(
+            "m7_takeoff.event_detect requires contact_on_thr <= kinematics_strong_contact_suppress_thr <= 1"
+        )
+    if ev["min_air_frames"] < 2:
+        errors.append("m7_takeoff.event_detect.min_air_frames must be >= 2")
+    if ev["min_ground_between_events_frames"] < 0:
+        errors.append("m7_takeoff.event_detect.min_ground_between_events_frames must be >= 0")
+    if ev["min_approach_frames"] < 0:
+        errors.append("m7_takeoff.event_detect.min_approach_frames must be >= 0")
+    if ev["max_approach_sec"] <= 0:
+        errors.append("m7_takeoff.event_detect.max_approach_sec must be > 0")
+
+    wl_h = m7["walkline"]["homography"]
+    if wl_h["scale_min"] >= wl_h["scale_max"]:
+        errors.append("m7_takeoff.walkline.homography.scale_min must be < scale_max")
+    if wl_h["min_inliers"] < 4:
+        errors.append("m7_takeoff.walkline.homography.min_inliers must be >= 4")
+
+    ka = m7["knee_angle"]
+    if not (0.0 < ka["no_pop_max_deg"] < ka["full_pop_min_deg"] <= 180.0):
+        errors.append("m7_takeoff.knee_angle requires 0 < no_pop_max_deg < full_pop_min_deg <= 180")
+    pp = ka["power_profile"]
+    if pp["explosive_max_t10_90_s"] >= pp["sustained_min_t10_90_s"]:
+        errors.append("m7_takeoff.knee_angle.power_profile requires explosive_max_t10_90_s < sustained_min_t10_90_s")
 
     return errors
 
