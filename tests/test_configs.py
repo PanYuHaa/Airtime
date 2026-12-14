@@ -45,6 +45,15 @@ def test_validate_pipeline_config_rejects_bad_scale_range() -> None:
     assert any("scale_min" in e for e in errs)
 
 
+def test_validate_pipeline_config_rejects_bad_m7_takeoff_thresholds() -> None:
+    validator = _load_validator()
+    bad = copy.deepcopy(cfg.load_pipeline_config())
+    bad["m7_takeoff"]["knee_angle"]["no_pop_max_deg"] = 30.0
+    bad["m7_takeoff"]["knee_angle"]["full_pop_min_deg"] = 20.0
+    errs = validator.validate_pipeline_config(bad)
+    assert any("no_pop_max_deg" in e for e in errs)
+
+
 def test_validate_pipeline_config_rejects_unknown_keys() -> None:
     validator = _load_validator()
     bad = copy.deepcopy(cfg.load_pipeline_config())

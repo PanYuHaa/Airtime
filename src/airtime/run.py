@@ -12,6 +12,7 @@
     pose2d   M2  2D 关键点（RTMPose-x，Halpe26）
     gemx     M3  3D 人体重建（GEM-X，SOMA 77 关节）
     fuse     M3F 2D/3D 融合（得到最终骨架）
+    analyze  M7  起跳走线与膝关节发力曲线分析（可选 --no-analysis 跳过）
     overlay  M8  骨架叠加视频（可选，需要源视频）
 """
 from __future__ import annotations
@@ -26,7 +27,7 @@ from typing import Any
 
 from . import cfg
 
-STAGES = ["prep", "track", "pose2d", "gemx", "fuse", "overlay"]
+STAGES = ["prep", "track", "pose2d", "gemx", "fuse", "analyze", "overlay"]
 PIPELINE_DIR = Path(__file__).resolve().parent / "pipeline"
 
 
@@ -89,7 +90,9 @@ def main() -> int:
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
                     help="推理设备")
     ap.add_argument("--no-overlay", action="store_true",
-                    help="跳过叠加视频（更快，只要骨架数据时用）")
+                    help="跳过叠加视频（更快，只要骨架/分析数据时用）")
+    ap.add_argument("--no-analysis", action="store_true",
+                    help="跳过 M7 起跳走线与膝关节曲线分析及叠加")
     args = ap.parse_args()
 
     video = Path(args.video).expanduser().resolve()
@@ -114,9 +117,9 @@ def main() -> int:
 
     stop = "overlay" if args.stage == "all" else args.stage
     if args.no_overlay and stop == "overlay":
-        stop = "fuse"
+        stop = "fuse" if args.no_analysis else "analyze"
     upto = STAGES.index(stop) + 1
-    todo = STAGES[:upto]
+    todo = [s for s in STAGES[:upto] if not (args.no_analysis and s == "analyze")]
 
     vid, manifest = build_single_video_manifest(video, _load_optional_videos_cfg())
     manifest_p = out / "_input_manifest.json"
@@ -180,12 +183,24 @@ def main() -> int:
         if rc != 0:
             return rc
 
-    if "overlay" in todo:
-        rc = _run_stage("m8_overlay.py", [
+    if "analyze" in todo:
+        rc = _run_stage("m7_takeoff.py", [
             "--pkg", str(pkg),
             "--out", str(pkg),
             "--only", vid,
         ])
+        if rc != 0:
+            return rc
+
+    if "overlay" in todo:
+        ov_args = [
+            "--pkg", str(pkg),
+            "--out", str(pkg),
+            "--only", vid,
+        ]
+        if args.no_analysis:
+            ov_args.append("--no-analysis")
+        rc = _run_stage("m8_overlay.py", ov_args)
         if rc != 0:
             return rc
 
@@ -212,6 +227,11 @@ def main() -> int:
     if skel.is_dir():
         js = sorted(skel.glob("*.json"))
         print(f"  骨架文件: {len(js)} 个")
+    ana = pkg / "analysis"
+    if ana.is_dir():
+        ajs = sorted(ana.glob("*.json"))
+        apng = sorted(ana.glob("*.png"))
+        print(f"  起跳分析: {len(ajs)} 个 JSON, {len(apng)} 张曲线图")
     return 0
 
 

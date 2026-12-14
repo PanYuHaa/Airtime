@@ -25,6 +25,13 @@ import numpy as np
 
 from .. import cfg as CFG
 from .. import stage as STG
+from ..takeoff_viz import (
+    TextRenderer,
+    WalklineTracker,
+    draw_takeoff_pip_panel,
+    draw_walkline_and_plumb,
+    load_style_config,
+)
 
 # SOMA 骨骼连线（26 关节，与 skeleton.json 的 joint_names 一致）
 BONES: list[tuple[str, str, str]] = [
@@ -507,6 +514,24 @@ def _resolve_source_video(meta: dict[str, Any], videos_dir: Path | None) -> Path
     return None
 
 
+def _composite_bgr8_onto_hdr16(
+    img16: np.ndarray,
+    overlay8: np.ndarray,
+    diff_mask: np.ndarray,
+    spec: dict[str, Any],
+) -> None:
+    """将 8-bit 叠加层变化像素按 skeleton_on_hdr 信号值范围合成到 16-bit HDR 帧。"""
+    if not diff_mask.any():
+        return
+    hdr_sig = spec["color"]["skeleton_on_hdr"]
+    white = float(hdr_sig["white_signal"])
+    floor = float(hdr_sig["halo_floor_signal"])
+    base = overlay8.astype(np.float32) / 255.0
+    sig = np.clip(base * (white - floor) + floor, 0.0, 1.0)
+    sig16 = (sig * 65535.0).clip(0, 65535).astype(np.uint16)
+    img16[diff_mask] = sig16[diff_mask]
+
+
 def _render_sdr_video(
     clip: Path,
     dst: Path,
@@ -519,6 +544,12 @@ def _render_sdr_video(
     lw_halo: int,
     jr: int,
     spec: dict[str, Any],
+    *,
+    analysis_doc: dict[str, Any] | None = None,
+    walkline_tracker: WalklineTracker | None = None,
+    analysis_render_cfg: dict[str, Any] | None = None,
+    style_cfg: dict[str, Any] | None = None,
+    text_renderer: TextRenderer | None = None,
 ) -> tuple[bool, int, int, str]:
     cap = cv2.VideoCapture(str(clip))
     cmd = build_sdr_encode_cmd(W, H, fps, dst, spec)
@@ -530,10 +561,17 @@ def _render_sdr_video(
             ok, img = cap.read()
             if not ok or img is None:
                 break
+            # 先画雪面走线与髋垂线（位于骨架之下，避免遮挡肢体）
+            if walkline_tracker is not None:
+                wl_state = walkline_tracker.step(k, W, H)
+                draw_walkline_and_plumb(img, wl_state, style_cfg=style_cfg, render_cfg=analysis_render_cfg)
             trk_f = tracking[k] if k < len(tracking) else None
             n_lines_drawn += draw_frame_sdr(img, fd, trk_f, k, fps, lw, lw_halo, jr, spec)
             if fd.get("status") == "skeleton" and fd.get("joints"):
                 n_skel_drawn += 1
+            # 右下角同步起跳曲线与分级画中画
+            if analysis_doc is not None and text_renderer is not None:
+                draw_takeoff_pip_panel(img, analysis_doc, k, text_renderer, style_cfg=style_cfg)
             assert proc.stdin is not None
             proc.stdin.write(img.tobytes())
     except BrokenPipeError:
@@ -560,8 +598,14 @@ def _render_hdr_video(
     lw_halo: int,
     jr: int,
     spec: dict[str, Any],
+    *,
+    analysis_doc: dict[str, Any] | None = None,
+    walkline_tracker: WalklineTracker | None = None,
+    analysis_render_cfg: dict[str, Any] | None = None,
+    style_cfg: dict[str, Any] | None = None,
+    text_renderer: TextRenderer | None = None,
 ) -> tuple[bool, list[str], int, int, str]:
-    """流式 16-bit 解码原片 → 合成 HDR 骨架 → 写 overlay.mp4，再转 overlay_sdr.mp4。"""
+    """流式 16-bit 解码原片 → 合成 HDR 走线/骨架/画中画 → 写 overlay.mp4，再转 overlay_sdr.mp4。"""
     versions_cfg = spec["color"][kind]["versions"]
     main_name = versions_cfg[0]
     share_name = versions_cfg[1] if len(versions_cfg) > 1 else None
@@ -595,10 +639,24 @@ def _render_hdr_video(
                 break
             arr_rgb = np.frombuffer(buf, dtype=np.uint16).reshape(H, W, 3)
             img16 = arr_rgb[:, :, ::-1].copy()
+            # 1) 雪面走线与髋垂线（位于骨架之下）
+            if walkline_tracker is not None:
+                base8 = (img16 >> 8).astype(np.uint8)
+                wl_layer = base8.copy()
+                wl_state = walkline_tracker.step(k, W, H)
+                draw_walkline_and_plumb(wl_layer, wl_state, style_cfg=style_cfg, render_cfg=analysis_render_cfg)
+                _composite_bgr8_onto_hdr16(img16, wl_layer, np.any(wl_layer != base8, axis=2), spec)
+            # 2) 骨架与 HUD
             trk_f = tracking[k] if k < len(tracking) else None
             n_lines_drawn += draw_frame_hdr16(img16, fd, trk_f, k, fps, lw, lw_halo, jr, spec)
             if fd.get("status") == "skeleton" and fd.get("joints"):
                 n_skel_drawn += 1
+            # 3) 右下角同步起跳曲线画中画
+            if analysis_doc is not None and text_renderer is not None:
+                base8 = (img16 >> 8).astype(np.uint8)
+                pip_layer = base8.copy()
+                draw_takeoff_pip_panel(pip_layer, analysis_doc, k, text_renderer, style_cfg=style_cfg)
+                _composite_bgr8_onto_hdr16(img16, pip_layer, np.any(pip_layer != base8, axis=2), spec)
             enc.stdin.write(img16[:, :, ::-1].tobytes())
             written += 1
     except BrokenPipeError:
@@ -653,11 +711,14 @@ def main() -> int:
     ap.add_argument("--out", default=str(CFG.default_out()))
     ap.add_argument("--videos", default="", help="原始源视频目录（HDR 渲染需读原片；缺省使用 meta.source_path）")
     ap.add_argument("--only", default="")
+    ap.add_argument("--no-analysis", action="store_true", help="关闭 M7 雪面走线与起跳曲线画中画叠加")
     a = ap.parse_args()
     if not a.pkg:
         a.pkg = a.out
 
     spec = load_render_spec()
+    style_cfg = load_style_config()
+    text_renderer = TextRenderer()
     pkg = Path(a.pkg)
     out = Path(a.out)
     videos_dir = Path(a.videos).expanduser().resolve() if a.videos else None
@@ -679,7 +740,11 @@ def main() -> int:
         _t_vid = time.time()
         meta = index[vid]
         skel_p = out / "skeleton" / f"{vid}.json"
+        if not skel_p.exists():
+            skel_p = pkg / "skeleton" / f"{vid}.json"
         trk_p = out / "tracking" / f"{vid}.json"
+        if not trk_p.exists():
+            trk_p = pkg / "tracking" / f"{vid}.json"
         clip = pkg / "clips" / f"{vid}.mp4"
 
         if not (skel_p.exists() and trk_p.exists() and clip.exists()):
@@ -693,7 +758,22 @@ def main() -> int:
         n = len(frames_data)
         # E04：帧率以 skeleton.json 为准，而非视频容器元数据
         fps = float(skel["fps"])
-        W, H = [int(x) for x in meta["output_size"]]
+        if meta.get("output_size"):
+            W, H = [int(x) for x in meta["output_size"]]
+        else:
+            _cap_sz = cv2.VideoCapture(str(clip))
+            W = int(_cap_sz.get(cv2.CAP_PROP_FRAME_WIDTH))
+            H = int(_cap_sz.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            _cap_sz.release()
+
+        analysis_p = out / "analysis" / f"{vid}.json"
+        analysis_doc = None
+        walkline_tracker = None
+        analysis_render_cfg = None
+        if not a.no_analysis and analysis_p.is_file():
+            analysis_doc = json.load(open(analysis_p, encoding="utf-8"))
+            walkline_tracker = WalklineTracker(analysis_doc)
+            analysis_render_cfg = (analysis_doc.get("config") or {}).get("render", {})
 
         lw = max(2, int(round(spec["line_px_per_720"] * H / STYLE_REF_H)))
         lw_halo = lw + max(2, int(round(spec["halo_extra_px"] * H / STYLE_REF_H)))
@@ -714,12 +794,22 @@ def main() -> int:
 
         if kind in ("hlg", "pq") and src_video is not None:
             ok, versions, n_skel_drawn, n_lines_drawn, err = _render_hdr_video(
-                src_video, dst_dir, kind, frames_data, tracking, W, H, fps, lw, lw_halo, jr, spec
+                src_video, dst_dir, kind, frames_data, tracking, W, H, fps, lw, lw_halo, jr, spec,
+                analysis_doc=analysis_doc,
+                walkline_tracker=walkline_tracker,
+                analysis_render_cfg=analysis_render_cfg,
+                style_cfg=style_cfg,
+                text_renderer=text_renderer,
             )
         else:
             sdr_name = spec["color"]["sdr"]["versions"][0]
             ok, n_skel_drawn, n_lines_drawn, err = _render_sdr_video(
-                clip, dst_dir / sdr_name, frames_data, tracking, W, H, fps, lw, lw_halo, jr, spec
+                clip, dst_dir / sdr_name, frames_data, tracking, W, H, fps, lw, lw_halo, jr, spec,
+                analysis_doc=analysis_doc,
+                walkline_tracker=walkline_tracker,
+                analysis_render_cfg=analysis_render_cfg,
+                style_cfg=style_cfg,
+                text_renderer=text_renderer,
             )
             versions = [sdr_name] if ok else []
 
@@ -760,6 +850,7 @@ def main() -> int:
                 "fps": fps,
                 "skeleton_drawn": n_skel_drawn,
                 "lines_drawn": n_lines_drawn,
+                "analysis_overlay": analysis_doc is not None,
                 "color_kind": kind,
                 "source_color": color_info,
                 "versions": versions,

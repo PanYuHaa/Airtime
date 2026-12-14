@@ -17,7 +17,9 @@ runs/<run_name>/
 ├── work/<vid>/                 # M3 cropped clips, .pt predictions, and per-block cache sidecars (<tag>.json)
 ├── gem/<vid>/                  # M3 GEM-X per-block 3D outputs (seg*.npz, seg*_meta.json)
 ├── skeleton/<vid>.json         # ★ M3F final fused skeleton (primary output)
-├── render/<vid>/overlay.mp4    # M8 visual overlay (plus overlay_sdr.mp4 for 10-bit HLG/PQ HDR sources)
+├── analysis/<vid>.json         # ★ M7 multi-event walk-line & knee takeoff analysis
+├── analysis/<vid>_event*_curve.png # M7 high-res knee angle & angular velocity curves
+├── render/<vid>/overlay.mp4    # M8 visual overlay (skeleton + walk-line + PiP curve HUD; plus overlay_sdr.mp4 for HDR)
 └── *_stats.json / index.json   # Stage metrics and `_failed` failure records consumed by airtime-eval
 ```
 
@@ -114,9 +116,24 @@ runs/<run_name>/
 
 ---
 
-## 6. Configuration Contracts (`configs/`)
+## 6. Takeoff & Walk-Line Analysis (`airtime.takeoff_analysis.v1`)
 
-- `configs/pipeline.json`: Single source of truth for all pipeline thresholds (`m0_preprocess`, `m1_track`, `m2_pose2d`, `m3_gemx`, `m3f_fusion`, `m8_render`). Strictly validated (rejecting unknown keys) by `scripts/validate_configs.py`.
-- `configs/style.json`: Visual rendering tokens (`skeleton` and `hud` sections, `#RRGGBB` colors, alphas, and stroke widths).
+Stored at `analysis/<vid>.json` (produced by `airtime.pipeline.m7_takeoff`):
+
+- `schema`: `"airtime.takeoff_analysis.v1"`
+- `stabilization_summary`: `static_cam`, `mean_conf`, `degraded_frames`, `kalman_bridged_frames`, `degraded_ratio_pct`
+- `events[]`: ordered list of detected takeoff events, each containing:
+  - `event_id`, `approach_start_frame`, `takeoff_frame`, `landing_frame`, `airtime_frames`, `playback_airtime_s`, `real_airtime_s` (`null` when slow-mo unconfirmed), `detect_confidence`, `detect_cues`
+  - `walkline`: `n_points`, `ground_source_3d_ratio`, `mean_lateral_offset_ratio`, `max_abs_lateral_offset_ratio`
+  - `knee_takeoff`: `angle_source` (`"3d"` / `"2d_fallback"`), `leg_sync_mode` (`"bilateral"` / `"staggered_left"` / `"staggered_right"`), `pop_grade` & `pop_grade_zh` (`full_pop` / `partial_pop` / `no_pop` / `absorb`), `power_type` & `power_type_zh` (`explosive` / `progressive` / `sustained` / `none`), `power_time_basis`, `min_angle_deg`, `max_angle_deg`, `delta_angle_deg`, `playback_t_10_90_s`, `real_t_10_90_s`, `playback_peak_vel_deg_s`, `real_peak_vel_deg_s`, `burstiness_ratio`, `concentration_30pct`, `tracks.{left,right,mean}`
+  - `chart_png`: relative path to rendered high-res PNG dual curve
+- `frames_data[]`: per-frame `hip_2d`, `ground_2d`, `ground_source`, `knee_left_deg`, `knee_right_deg`, `knee_mean_deg`, `knee_vel_playback_deg_s`, `knee_vel_real_deg_s`, `foot_contact`, `H_prev_to_curr` (3×3 support-surface transform), `stab_conf`, `stab_status`.
+
+---
+
+## 7. Configuration Contracts (`configs/`)
+
+- `configs/pipeline.json`: Single source of truth for all pipeline thresholds (`m0_preprocess`, `m1_track`, `m2_pose2d`, `m3_gemx`, `m3f_fusion`, `m7_takeoff`, `m8_render`). Strictly validated (rejecting unknown keys) by `scripts/validate_configs.py`.
+- `configs/style.json`: Visual rendering tokens (`skeleton`, `hud`, and `takeoff` sections, `#RRGGBB` colors, alphas, and stroke widths).
 - `configs/joint_names.json`: Ordered 77-element SOMA joint list.
 - `configs/videos.example.json`: Template video manifest (`id`, `file`, `camera`, `target_hint`).
